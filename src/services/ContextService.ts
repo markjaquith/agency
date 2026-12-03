@@ -143,7 +143,7 @@ export class ContextService extends Context.Service<ContextService>()(
 				readonly cwd?: string
 				readonly compact?: boolean
 				readonly full?: boolean
-				readonly include?: readonly "ticket"[]
+				readonly include?: readonly ("ticket" | "review-source")[]
 			}) =>
 				Effect.gen(function* () {
 					const sourceFs = yield* FileSystemService
@@ -1108,8 +1108,10 @@ export class ContextService extends Context.Service<ContextService>()(
 					const reviewRepository = reviewData
 						? repositories.get(reviewData.repo)
 						: null
+					const observeReviewSource =
+						options.include?.includes("review-source") ?? false
 					const reviewSourceCommit =
-						reviewData && reviewRepository?.remote
+						observeReviewSource && reviewData && reviewRepository?.remote
 							? yield* fs
 									.runCommand(
 										[
@@ -1254,10 +1256,14 @@ export class ContextService extends Context.Service<ContextService>()(
 						review: reviewData
 							? {
 									...reviewData,
-									sourceObservation: {
-										available: reviewSourceCommit !== null,
-										commit: reviewSourceCommit?.split(/\s+/)[0] ?? null,
-									},
+									...(observeReviewSource
+										? {
+												sourceObservation: {
+													available: reviewSourceCommit !== null,
+													commit: reviewSourceCommit?.split(/\s+/)[0] ?? null,
+												},
+											}
+										: {}),
 									checkout: referenceCheckouts[0] ?? null,
 								}
 							: null,

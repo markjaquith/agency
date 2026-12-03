@@ -1670,7 +1670,7 @@ exec ${JSON.stringify(realGit)} "$@"
 		).toEqual([])
 	})
 
-	test("queries review sources concurrently", async () => {
+	test("queries review sources with one ls-remote per remote", async () => {
 		const source = join(root, "source")
 		for (const id of ["first", "second", "third"]) {
 			const ref = `review-${id}`
@@ -1689,30 +1689,23 @@ exec ${JSON.stringify(realGit)} "$@"
 			)
 		}
 
-		const barrier = join(root, "review-query-barrier")
-		await mkdir(barrier)
+		const log = join(root, "ls-remote.log")
 		const realGit = Bun.which("git")!
 		await Bun.write(
 			join(root, "bin", "git"),
 			`#!/bin/sh
 case "$*" in
 *"ls-remote"*)
-  ref=""
-  for argument in "$@"; do ref="$argument"; done
-  id="\${ref##*-}"
-  touch ${JSON.stringify(barrier)}/"$id"
-  attempt=0
-  while [ "$attempt" -lt 200 ]; do
-    set -- ${JSON.stringify(barrier)}/*
-    if [ -e "$1" ] && [ "$#" -ge 3 ]; then printf '%s\t%s\n' '0123456789012345678901234567890123456789' "$ref"; exit 0; fi
-    attempt=$((attempt + 1))
-    sleep 0.01
+  echo "$*" >> ${JSON.stringify(log)}
+  shift 2
+  for ref in "$@"; do
+    printf '%s\\trefs/heads/x%s\\n' 'ffffffffffffffffffffffffffffffffffffffff' "$ref"
+    printf '%s\\trefs/heads/%s\\n' '0123456789012345678901234567890123456789' "$ref"
   done
-  echo "review source queries were serialized" >&2
-  exit 9
+  printf '%s\\trefs/heads/unrelated\\n' 'ffffffffffffffffffffffffffffffffffffffff'
   ;;
+*) exec ${JSON.stringify(realGit)} "$@" ;;
 esac
-exec ${JSON.stringify(realGit)} "$@"
 `,
 		)
 		await chmod(join(root, "bin", "git"), 0o755)
@@ -1727,6 +1720,16 @@ exec ${JSON.stringify(realGit)} "$@"
 				(warning) => warning.kind === "review-source-unavailable",
 			),
 		).toEqual([])
+		const calls = (await Bun.file(log).text()).trim().split("\n")
+		expect(calls).toHaveLength(1)
+		expect(calls[0]).toContain("review-first")
+		expect(calls[0]).toContain("review-second")
+		expect(calls[0]).toContain("review-third")
+		expect(
+			result.executions
+				.filter((execution) => execution.review)
+				.map((execution) => execution.review?.sourceCommit),
+		).toEqual(Array(3).fill("0123456789012345678901234567890123456789"))
 	})
 
 	test("keeps pull request query failures concise", async () => {

@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { cleanupTempDir, createTempDir, runTestEffect } from "../test-utils"
 import {
 	GitVersionControlService,
-	isDirtyGitStatus,
+	gitStatusDirty,
 	VersionControlService,
 } from "./VersionControlService"
 import { FileSystemService } from "./FileSystemService"
@@ -16,11 +16,62 @@ describe("VersionControlService", () => {
 		await Promise.all(roots.splice(0).map(cleanupTempDir))
 	})
 
-	test("ignores only untracked .DS_Store files in Git status", () => {
-		expect(isDirtyGitStatus("?? .DS_Store\0?? nested/.DS_Store\0")).toBe(false)
-		expect(isDirtyGitStatus("?? folder with spaces/.DS_Store\0")).toBe(false)
-		expect(isDirtyGitStatus("?? nested/file.txt\n")).toBe(true)
-		expect(isDirtyGitStatus(" M .DS_Store\n")).toBe(true)
+	test("ignores only untracked .DS_Store files in Git status", async () => {
+		const dirty = (output: string) =>
+			Effect.runPromise(gitStatusDirty(() => Effect.succeed(output)))
+		expect(await dirty("?? .DS_Store\0?? nested/.DS_Store\0")).toBe(false)
+		expect(await dirty("?? folder with spaces/.DS_Store\0")).toBe(false)
+		expect(await dirty("?? nested/file.txt\n")).toBe(true)
+		expect(await dirty(" M .DS_Store\n")).toBe(true)
+	})
+
+	test("checks dirtiness without enumerating untracked trees", async () => {
+		const root = await createTempDir()
+		roots.push(root)
+		const git = (...args: string[]) =>
+			Bun.spawn(["git", ...args], { cwd: root, stdout: "pipe" }).exited
+		await git("init", "-q")
+		await git("config", "core.excludesFile", "/dev/null")
+		const calls: string[][] = []
+		const dirty = () =>
+			Effect.runPromise(
+				gitStatusDirty((args) => {
+					calls.push([...args])
+					return Effect.promise(async () => {
+						const proc = Bun.spawn(["git", ...args], {
+							cwd: root,
+							stdout: "pipe",
+						})
+						const stdout = await new Response(proc.stdout).text()
+						return (await proc.exited) === 0 ? stdout : null
+					})
+				}),
+			)
+
+		expect(await dirty()).toBe(false)
+		expect(calls).toEqual([
+			["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+		])
+
+		await Bun.write(join(root, "metadata", "nested", ".DS_Store"), "")
+		await Bun.write(join(root, ".DS_Store"), "")
+		calls.length = 0
+		expect(await dirty()).toBe(false)
+		expect(calls[1]).toEqual([
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--untracked-files=all",
+			"--",
+			":(literal)metadata/",
+		])
+
+		await Bun.write(join(root, "metadata", "notes.txt"), "")
+		expect(await dirty()).toBe(true)
+		await Bun.write(join(root, "file.txt"), "")
+		calls.length = 0
+		expect(await dirty()).toBe(true)
+		expect(calls).toHaveLength(1)
 	})
 
 	test("inspects a Git repository with one subprocess", async () => {

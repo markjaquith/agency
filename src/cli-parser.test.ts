@@ -861,10 +861,13 @@ describe("strict CLI parsing", () => {
 		}
 	})
 
-	test("accepts only the ticket include layer for context", () => {
+	test("accepts only supported include layers for context", () => {
 		expect(
 			parseCli(["context", "--include", "ticket", "--json"]).values,
 		).toMatchObject({ include: ["ticket"], json: true })
+		expect(
+			parseCli(["context", "--include", "review-source"]).values,
+		).toMatchObject({ include: ["review-source"] })
 		expect(() => parseCli(["context", "--include", "git"])).toThrow(
 			"Invalid '--include' value 'git'",
 		)

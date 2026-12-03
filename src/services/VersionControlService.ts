@@ -62,14 +62,50 @@ export interface VersionControlBackend {
 
 const ignoredUntrackedGitPath = /^(?:.*\/)?\.DS_Store$/
 
-export const isDirtyGitStatus = (output: string): boolean =>
-	(output.includes("\0") ? output.split("\0") : output.split(/\r?\n/)).some(
-		(line) => {
-			if (!line) return false
-			if (!line.startsWith("?? ")) return true
-			return !ignoredUntrackedGitPath.test(line.slice(3))
-		},
+const statusEntries = (output: string) =>
+	(output.includes("\0") ? output.split("\0") : output.split(/\r?\n/)).filter(
+		Boolean,
 	)
+
+const isDirtyGitStatus = (output: string): boolean =>
+	statusEntries(output).some((line) => {
+		if (!line.startsWith("?? ")) return true
+		return !ignoredUntrackedGitPath.test(line.slice(3))
+	})
+
+const dirtyStatusArgs = ["status", "--porcelain=v1", "-z"] as const
+
+/**
+ * Determines checkout dirtiness without enumerating every untracked file.
+ * `--untracked-files=all` walks large untracked trees and can take tens of
+ * seconds; `normal` collapses them to directories, which are expanded only
+ * when present so ignorable metadata such as `.DS_Store` stays clean.
+ */
+export const gitStatusDirty = <E, R>(
+	status: (args: readonly string[]) => Effect.Effect<string | null, E, R>,
+): Effect.Effect<boolean | null, E, R> =>
+	Effect.gen(function* () {
+		const output = yield* status([
+			...dirtyStatusArgs,
+			"--untracked-files=normal",
+		])
+		if (output === null) return null
+		const directories: string[] = []
+		for (const line of statusEntries(output)) {
+			if (!line.startsWith("?? ")) return true
+			const path = line.slice(3)
+			if (path.endsWith("/")) directories.push(path)
+			else if (!ignoredUntrackedGitPath.test(path)) return true
+		}
+		if (directories.length === 0) return false
+		const expanded = yield* status([
+			...dirtyStatusArgs,
+			"--untracked-files=all",
+			"--",
+			...directories.map((directory) => `:(literal)${directory}`),
+		])
+		return expanded === null ? null : isDirtyGitStatus(expanded)
+	})
 
 class VersionControlError extends Data.TaggedError("VersionControlError")<{
 	readonly message: string
@@ -304,21 +340,17 @@ export class GitVersionControlService extends Context.Service<GitVersionControlS
 					workspaceDirty: (workspacePath) =>
 						Effect.gen(function* () {
 							const fs = yield* FileSystemService
-							const result = yield* fs.runCommand(
-								[
-									"git",
-									"-C",
-									workspacePath,
-									"status",
-									"--porcelain=v1",
-									"-z",
-									"--untracked-files=all",
-								],
-								{ captureOutput: true },
+							return yield* gitStatusDirty((args) =>
+								fs
+									.runCommand(["git", "-C", workspacePath, ...args], {
+										captureOutput: true,
+									})
+									.pipe(
+										Effect.map((result) =>
+											result.exitCode === 0 ? result.stdout : null,
+										),
+									),
 							)
-							return result.exitCode === 0
-								? isDirtyGitStatus(result.stdout)
-								: null
 						}),
 					fetch: (repositoryPath, remote = "origin", branch) =>
 						Effect.gen(function* () {

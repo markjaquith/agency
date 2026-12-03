@@ -831,6 +831,10 @@ Pass `--include runtime` to add a `runtime` object for an execution-unit target:
 the unit's reconciled runtime binding and any inferred agent panes (see
 [Runtime Bindings](#runtime-bindings)). Other targets report `runtime: null`.
 
+Pass `--include review-source` to add `review.sourceObservation` for a review
+task by querying the remote for the review source's current commit. Context
+otherwise stays local, because `git ls-remote` can take seconds on large remotes.
+
 ### Workbase Graph
 
 `agency graph --json` exports the complete workbase as graph contract version 1.

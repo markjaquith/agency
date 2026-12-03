@@ -1112,7 +1112,7 @@ const commands = {
 	},
 	context: {
 		usage:
-			"agency context [target] [--json] [--compact | --full] [--include <ticket|runtime>]",
+			"agency context [target] [--json] [--compact | --full] [--include <ticket|runtime|review-source>]",
 		options: {
 			...outputOptions,
 			...entitySelectorOptions,
@@ -1122,7 +1122,7 @@ const commands = {
 		},
 		command: {
 			usage:
-				"agency context [target] [--json] [--compact | --full] [--include <ticket|runtime>]",
+				"agency context [target] [--json] [--compact | --full] [--include <ticket|runtime|review-source>]",
 			minArgs: 0,
 			maxArgs: 1,
 			options: ["json", "compact", "full", "epic", "task", "phase", "include"],
@@ -1470,9 +1470,13 @@ function validateContextOptions(
 			? []
 			: [supplied]
 	for (const value of entries) {
-		if (value !== "ticket" && value !== "runtime") {
+		if (
+			value !== "ticket" &&
+			value !== "runtime" &&
+			value !== "review-source"
+		) {
 			throw usageError(
-				`Invalid '--include' value '${String(value)}'. Expected one of: ticket, runtime.`,
+				`Invalid '--include' value '${String(value)}'. Expected one of: ticket, runtime, review-source.`,
 				spec.usage,
 			)
 		}
