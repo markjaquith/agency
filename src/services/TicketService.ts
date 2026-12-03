@@ -112,6 +112,9 @@ export class TicketService extends Context.Service<TicketService>()(
 			}
 
 			return {
+				/** Identify a ticket URL without querying its provider. */
+				recognize: (url: string): TicketReference | null =>
+					resolve(url)?.reference ?? null,
 				/**
 				 * Read live ticket state; failures become explicit record states.
 				 * `fresh` bypasses the short-lived cache.

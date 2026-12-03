@@ -198,7 +198,6 @@ describe("GraphMutationService", () => {
 		const topologyUpdates = [
 			{ repo: "docs" },
 			{ repos: [{ repo: "docs", ref: "main" }] },
-			{ branch: "feature/materialized" },
 			{ base: "develop" },
 		]
 
@@ -370,6 +369,192 @@ describe("GraphMutationService", () => {
 		test("rejects a base that does not resolve", async () => {
 			await expect(updateBase("missing")).rejects.toThrow(
 				"resolves to a commit",
+			)
+		})
+	})
+
+	describe("branch changes with a materialized Git checkout", () => {
+		const git = (cwd: string, ...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd,
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.com",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.com",
+				},
+			})
+			if (result.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`)
+			return result.stdout.toString().trim()
+		}
+		const branches = (cwd: string) =>
+			git(cwd, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+				.split("\n")
+				.sort()
+		let checkout: string
+
+		const initCheckout = (path: string, branch: string) => {
+			git(path, "init", "-q", "-b", "main")
+			Bun.spawnSync(["sh", "-c", "echo root > root.txt"], { cwd: path })
+			git(path, "add", "root.txt")
+			git(path, "commit", "-q", "-m", "root")
+			git(path, "checkout", "-q", "-b", branch)
+		}
+
+		beforeEach(async () => {
+			checkout = join(root, "tasks/alpha/code/agency")
+			await mkdir(checkout, { recursive: true })
+			initCheckout(checkout, "task/alpha")
+		})
+
+		const updateTask = (
+			updates: Record<string, unknown>,
+			ifRevision?: string,
+		) =>
+			runTestEffect(
+				Effect.gen(function* () {
+					return yield* (yield* GraphMutationService).updateTask(
+						"alpha",
+						updates,
+						root,
+						ifRevision,
+					)
+				}),
+			)
+		const recordedBranch = () =>
+			runTestEffect(
+				Effect.gen(function* () {
+					const data = (yield* (yield* TaskService).show("alpha", root)).data
+					return "branch" in data ? data.branch : null
+				}),
+			)
+
+		test("renames the local branch, retargets its upstream, and records it", async () => {
+			git(checkout, "config", "branch.task/alpha.remote", "origin")
+			git(
+				checkout,
+				"config",
+				"branch.task/alpha.merge",
+				"refs/heads/task/alpha",
+			)
+			const output = await updateTask({ branch: "feature/alpha" })
+			expect(output).toMatchObject({
+				operation: "task.update",
+				changed: true,
+				branchRename: {
+					from: "task/alpha",
+					to: "feature/alpha",
+					mode: "renamed",
+					upstream: {
+						remote: "origin",
+						from: "refs/heads/task/alpha",
+						to: "refs/heads/feature/alpha",
+					},
+				},
+			})
+			expect(git(checkout, "symbolic-ref", "--short", "HEAD")).toBe(
+				"feature/alpha",
+			)
+			expect(branches(checkout)).toEqual(["feature/alpha", "main"])
+			expect(git(checkout, "config", "branch.feature/alpha.merge")).toBe(
+				"refs/heads/feature/alpha",
+			)
+			expect(await recordedBranch()).toBe("feature/alpha")
+		})
+
+		test("renames a branch whose name changes only in case", async () => {
+			await updateTask({ branch: "feature/Alpha" })
+			const output = await updateTask({ branch: "feature/alpha" })
+			expect(output.branchRename).toMatchObject({ mode: "renamed" })
+			expect(git(checkout, "symbolic-ref", "--short", "HEAD")).toBe(
+				"feature/alpha",
+			)
+			expect(branches(checkout)).toEqual(["feature/alpha", "main"])
+			expect(await recordedBranch()).toBe("feature/alpha")
+		})
+
+		test("records a branch that was already renamed in the checkout", async () => {
+			git(checkout, "branch", "-m", "task/alpha", "renamed/alpha")
+			const output = await updateTask({ branch: "renamed/alpha" })
+			expect(output.branchRename).toMatchObject({
+				from: "task/alpha",
+				to: "renamed/alpha",
+				mode: "recorded",
+				upstream: null,
+			})
+			expect(await recordedBranch()).toBe("renamed/alpha")
+		})
+
+		test("refuses while a pull request is recorded unless it is cleared", async () => {
+			await updateTask({ pr: "https://github.com/example/agency/pull/12" })
+			await expect(updateTask({ branch: "feature/alpha" })).rejects.toThrow(
+				"a pull request is recorded for branch 'task/alpha'",
+			)
+			expect(git(checkout, "symbolic-ref", "--short", "HEAD")).toBe(
+				"task/alpha",
+			)
+			await updateTask({ branch: "feature/alpha", pr: null })
+			expect(await recordedBranch()).toBe("feature/alpha")
+		})
+
+		test("refuses an existing target branch, another checked-out branch, or a combined base change", async () => {
+			git(checkout, "branch", "taken")
+			await expect(updateTask({ branch: "taken" })).rejects.toThrow(
+				"branch 'taken' already exists",
+			)
+			await expect(
+				updateTask({ branch: "feature/alpha", base: "develop" }),
+			).rejects.toThrow("change its branch and base in separate updates")
+			git(checkout, "checkout", "-q", "main")
+			await expect(updateTask({ branch: "feature/alpha" })).rejects.toThrow(
+				"not on declared branch 'task/alpha' or on 'feature/alpha'",
+			)
+			expect(await recordedBranch()).toBe("task/alpha")
+		})
+
+		test("reverts the Git rename when the document write is rejected", async () => {
+			await expect(
+				updateTask({ branch: "feature/alpha" }, "0".repeat(64)),
+			).rejects.toThrow()
+			expect(git(checkout, "symbolic-ref", "--short", "HEAD")).toBe(
+				"task/alpha",
+			)
+			expect(branches(checkout)).toEqual(["main", "task/alpha"])
+			expect(await recordedBranch()).toBe("task/alpha")
+		})
+
+		test("renames a materialized phase branch", async () => {
+			const phaseCheckout = join(root, "tasks/multi/phases/build/code/agency")
+			await mkdir(phaseCheckout, { recursive: true })
+			initCheckout(phaseCheckout, "task/multi-build")
+			const output = await runTestEffect(
+				Effect.gen(function* () {
+					return yield* (yield* GraphMutationService).updatePhase(
+						"multi",
+						"build",
+						{ branch: "feature/build" },
+						root,
+					)
+				}),
+			)
+			expect(output.branchRename).toMatchObject({ mode: "renamed" })
+			expect(git(phaseCheckout, "symbolic-ref", "--short", "HEAD")).toBe(
+				"feature/build",
+			)
+		})
+
+		test("enforces an opt-in lowercase branch policy", async () => {
+			await Bun.write(
+				join(root, "agency.json"),
+				JSON.stringify({ version: 2, branchPolicy: { lowercase: true } }),
+			)
+			await expect(updateTask({ branch: "Feature/Alpha" })).rejects.toThrow(
+				"branches must be lowercase",
+			)
+			expect(git(checkout, "symbolic-ref", "--short", "HEAD")).toBe(
+				"task/alpha",
 			)
 		})
 	})

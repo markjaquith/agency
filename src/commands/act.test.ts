@@ -1814,6 +1814,58 @@ describe("act command", () => {
 		).toEqual([])
 	})
 
+	test("renames the branch of a materialized checkout", async () => {
+		await seedRepository()
+		await createTask("renamed")
+		expect(
+			(await discoverAction("renamed", "branch-rename")).blockedActions,
+		).toEqual([
+			expect.objectContaining({
+				blockedReason:
+					"Local checkout is not materialized; update the branch metadata directly",
+			}),
+		])
+		await materializeTask("renamed")
+		const target = await discoverAction("renamed", "branch-rename")
+		expect(target.actions).toEqual([
+			expect.objectContaining({
+				id: "branch-rename",
+				inputs: [expect.objectContaining({ id: "branch", required: true })],
+				commandTemplate: [
+					"agency",
+					"task",
+					"update",
+					"renamed",
+					"--branch",
+					"<branch>",
+					"--if-revision",
+					target.revision,
+				],
+			}),
+		])
+
+		await runTestEffect(
+			act(
+				{ cwd: root, taskId: "renamed", action: "branch-rename", silent: true },
+				{
+					...scriptedInteraction([]),
+					text: () => Effect.succeed("task/Renamed"),
+				},
+			),
+		)
+		const checkout = join(root, "tasks/renamed/code/agency")
+		expect(
+			Bun.spawnSync(["git", "symbolic-ref", "--short", "HEAD"], {
+				cwd: checkout,
+			})
+				.stdout.toString()
+				.trim(),
+		).toBe("task/Renamed")
+		expect(
+			await Bun.file(join(root, "tasks/renamed/TASK.md")).text(),
+		).toContain("branch: task/Renamed")
+	})
+
 	test("offers target-aware publication and review maintenance actions", async () => {
 		await createTask("example")
 		await runTestEffect(

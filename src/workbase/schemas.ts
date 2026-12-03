@@ -127,6 +127,12 @@ export const WorkbaseConfig = Schema.Struct({
 	),
 	chooserCommand: Schema.optional(Schema.NonEmptyArray(NonEmptyString)),
 	branchNameCommand: Schema.optional(Schema.NonEmptyArray(NonEmptyString)),
+	branchPolicy: Schema.optional(
+		Schema.Struct({
+			/** Require lowercase execution branches; lowercases built-in defaults. */
+			lowercase: Schema.optional(Schema.Boolean),
+		}),
+	),
 	worktreeCreateCommand: Schema.optional(Schema.NonEmptyArray(NonEmptyString)),
 	worktreeRemoveCommand: Schema.optional(Schema.NonEmptyArray(NonEmptyString)),
 	agents: Schema.optional(

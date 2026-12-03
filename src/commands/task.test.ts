@@ -399,3 +399,147 @@ describe("task creation input", () => {
 		])
 	})
 })
+
+describe("task branches and ticket context", () => {
+	let root: string
+	const ticket = "https://example.atlassian.net/browse/CAN-2120"
+	// Resolves the last path segment of {ticket}: the task ID or ticket key.
+	const resolver = ["sh", "-c", 'printf "b/%s" "$(basename "$1")"', "resolver"]
+
+	beforeEach(async () => {
+		root = await createTempDir()
+		await mkdir(join(root, "repos/agency"), { recursive: true })
+		await writeConfig({ branchNameCommand: [...resolver, "{ticket}"] })
+	})
+
+	afterEach(async () => cleanupTempDir(root))
+
+	const writeConfig = (config: Record<string, unknown>) =>
+		Bun.write(
+			join(root, "agency.json"),
+			JSON.stringify({ version: 2, ...config }),
+		)
+	const run = async (options: Parameters<typeof task>[0]) => {
+		const [output] = await captureLogs(() =>
+			runTestEffect(task({ cwd: root, json: true, ...options })),
+		)
+		return JSON.parse(output!)
+	}
+	const create = (
+		id: string,
+		extra: Partial<Parameters<typeof task>[0]> = {},
+	) => run({ subcommand: "create", args: [id], repo: "agency", ...extra })
+	const branchOf = async (id: string) =>
+		(await run({ subcommand: "show", args: [id] })).data.branch
+
+	test("warns when creation omits --ticket-url but a source is a ticket", async () => {
+		const output = await create("CAN-2120-guard", {
+			authoritativeSources: [ticket, "https://example.com/spec"],
+		})
+		expect(output.data.branch).toBe("b/CAN-2120-guard")
+		expect(output.warnings).toEqual([
+			expect.stringContaining(
+				`agency task update CAN-2120-guard --ticket-url ${ticket}`,
+			),
+		])
+		const described = await create("described", {
+			description: `Implements ${ticket}.`,
+		})
+		expect(described.warnings).toHaveLength(1)
+		expect(
+			(await create("tracked", { ticketUrl: ticket, description: ticket }))
+				.warnings,
+		).toEqual([])
+	})
+
+	test("re-resolves a resolver-chosen branch when an unmaterialized task's ticket changes", async () => {
+		await create("CAN-2120-guard")
+		const output = await run({
+			subcommand: "update",
+			args: ["CAN-2120-guard"],
+			ticketUrl: ticket,
+		})
+		expect(output.branchResolution).toEqual({
+			previous: "b/CAN-2120-guard",
+			branch: "b/CAN-2120",
+			reason: "ticket-changed",
+		})
+		expect(output.warnings).toEqual([])
+		expect(await branchOf("CAN-2120-guard")).toBe("b/CAN-2120")
+	})
+
+	test("keeps explicit or materialized branches and warns", async () => {
+		await create("explicit", { branch: "chosen/explicit" })
+		const explicit = await run({
+			subcommand: "update",
+			args: ["explicit"],
+			ticketUrl: ticket,
+		})
+		expect(explicit.branchResolution).toBeUndefined()
+		expect(explicit.warnings).toEqual([
+			expect.stringContaining("Branch 'chosen/explicit' was kept"),
+		])
+		expect(await branchOf("explicit")).toBe("chosen/explicit")
+
+		await create("materialized")
+		await mkdir(join(root, "tasks/materialized/code"), { recursive: true })
+		const materialized = await run({
+			subcommand: "update",
+			args: ["materialized"],
+			ticketUrl: ticket,
+		})
+		expect(materialized.warnings).toEqual([
+			expect.stringContaining(
+				"agency task update materialized --branch b/CAN-2120",
+			),
+		])
+		expect(await branchOf("materialized")).toBe("b/materialized")
+
+		await writeConfig({})
+		await create("plain")
+		const plain = await run({
+			subcommand: "update",
+			args: ["plain"],
+			ticketUrl: ticket,
+		})
+		expect(plain.warnings).toEqual([])
+		expect(await branchOf("plain")).toBe("task/plain")
+	})
+
+	test("applies an opt-in lowercase branch policy", async () => {
+		await writeConfig({ branchPolicy: { lowercase: true } })
+		expect((await create("CAN-1-Default")).data.branch).toBe(
+			"task/can-1-default",
+		)
+		const explicit = await runTestEffect(
+			task({
+				subcommand: "create",
+				args: ["upper"],
+				repo: "agency",
+				branch: "Upper/Branch",
+				cwd: root,
+				silent: true,
+			}),
+		).catch((error: unknown) => error)
+		expect(errorEnvelope(explicit).error).toMatchObject({
+			code: "BRANCH_POLICY_VIOLATION",
+			fields: { branch: "Upper/Branch", source: "explicit" },
+		})
+
+		await writeConfig({
+			branchPolicy: { lowercase: true },
+			branchNameCommand: [...resolver, "{ticket}"],
+		})
+		await expect(
+			runTestEffect(
+				task({
+					subcommand: "create",
+					args: ["CAN-2-Resolved"],
+					repo: "agency",
+					cwd: root,
+					silent: true,
+				}),
+			),
+		).rejects.toThrow("branchNameCommand produced 'b/CAN-2-Resolved'")
+	})
+})

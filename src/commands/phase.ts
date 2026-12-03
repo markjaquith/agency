@@ -75,18 +75,17 @@ export const phase = (options: PhaseOptions, work: StartWork = startWork) =>
 				}
 				const { root, taskId } = yield* resolveTaskSelector(selector, cwd)
 				const parent = yield* tasks.show(taskId, root)
-				const branch =
-					options.branch ??
-					(yield* resolveBranchName({
-						id: phaseId,
-						taskId,
-						phaseId,
-						ticketUrl: parent.data.ticketUrl,
-						repo: options.repo,
-						base: options.base,
-						defaultBranch: `task/${taskId}-${phaseId}`,
-						startPath: root,
-					}))
+				const branch = yield* resolveBranchName({
+					id: phaseId,
+					taskId,
+					phaseId,
+					ticketUrl: parent.data.ticketUrl,
+					repo: options.repo,
+					base: options.base,
+					defaultBranch: `task/${taskId}-${phaseId}`,
+					explicit: options.branch,
+					startPath: root,
+				})
 				const record = yield* phases.create(
 					{
 						taskId,
@@ -368,7 +367,9 @@ Update options:
   --description <text> / --clear-description
   --repo <alias>        Replace the writable repository
   --reference <alias>:<ref> / --clear-references
-  --branch <name>       Replace the working branch
+  --branch <name>       Replace the working branch; renames a materialized
+                        checkout's local branch (refused while a PR is recorded
+                        unless --clear-pr is also given)
   --base <name>         Replace the base branch
   --pr-url <url> / --clear-pr
 

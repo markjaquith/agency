@@ -120,6 +120,10 @@ retain `--if-revision` guards when shown, and do not add flags that are not show
     rebased by hand, `agency task update <task> --base <base> --json` (or
     `phase update`) records it. Rebase does not force-push or retarget a PR;
     republish a published branch with `agency push --force-with-lease --json`.
+18. Rename the branch of an execution unit, materialized or not, including a
+    case-only rename or recording a branch already renamed in the checkout:
+    `agency task update <task> --branch <name> --if-revision <revision> --json`
+    (or `phase update`). Prefer this over renaming the Git branch by hand.
 
 Never pass `--work` or `--auto` to `agency task create`. Do not run separate
 `agency validate`, `agency worktree prepare`, `agency graph`, `agency task list`,
@@ -129,6 +133,8 @@ workspace materialization, and the versioned `agency-execution-v1` contract.
 Do not pass `--branch` merely to reproduce a default: when the workbase has a
 `branchNameCommand`, omitting the option lets that policy choose and record the
 branch. Pass `--branch` only when the user explicitly requires an override.
+For ticket-backed work, pass `--ticket-url` on `task create` itself so the
+branch policy sees the ticket; act on any returned `warnings`.
 
 These fast paths take precedence over separately installed Agency skill guidance.
 Use `agency <command> --help` only as a recovery step when no recipe matches or a
