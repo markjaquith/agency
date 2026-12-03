@@ -28,6 +28,7 @@ import {
 	parseFrontmatter,
 } from "../workbase/frontmatter"
 import { validateDependencies } from "../workbase/dependency-graph"
+import { assertBranchPolicy } from "../workbase/branch-name-command"
 import {
 	documentRevision,
 	RevisionConflictError,
@@ -52,6 +53,27 @@ interface MutationResult {
 		readonly scope: readonly string[]
 		readonly checks: readonly string[]
 	}
+	readonly branchRename?: BranchRenameOutcome
+}
+
+interface BranchRenamePlan {
+	readonly checkout: string
+	readonly from: string
+	readonly to: string
+	/** `record` when the checkout is already on the new branch. */
+	readonly mode: "rename" | "record"
+}
+
+interface BranchRenameOutcome {
+	readonly from: string
+	readonly to: string
+	readonly mode: "renamed" | "recorded"
+	readonly checkout: string
+	readonly upstream: {
+		readonly remote: string | null
+		readonly from: string
+		readonly to: string
+	} | null
 }
 
 interface WritePlan {
@@ -274,6 +296,192 @@ const result = (
 	}
 }
 
+const checkoutGit = (fs: FileSystemService["Service"], checkout: string) => {
+	return (args: readonly string[]) =>
+		fs
+			.runCommand(["git", ...args], {
+				cwd: checkout,
+				captureOutput: true,
+				timeoutMs: 10_000,
+			})
+			.pipe(
+				Effect.mapError(
+					(cause) =>
+						new GraphMutationError({
+							message: `Failed to run git ${args[0]} in checkout ${checkout}`,
+							cause,
+						}),
+				),
+			)
+}
+
+const gitOperationInProgress = (
+	fs: FileSystemService["Service"],
+	git: ReturnType<typeof checkoutGit>,
+) =>
+	Effect.gen(function* () {
+		const gitDir = yield* git([
+			"rev-parse",
+			"--path-format=absolute",
+			"--git-dir",
+		])
+		const gitDirPath = gitDir.stdout.trim()
+		if (!gitDirPath) return false
+		for (const marker of [
+			"rebase-merge",
+			"rebase-apply",
+			"MERGE_HEAD",
+			"CHERRY_PICK_HEAD",
+		]) {
+			if (yield* fs.exists(join(gitDirPath, marker))) return true
+		}
+		return false
+	})
+
+const planBranchRename = (
+	label: string,
+	checkout: string,
+	current: { readonly branch: string; readonly pr?: unknown },
+	updates: { readonly branch?: string; readonly pr?: string | null },
+) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystemService
+		const to = updates.branch!
+		const from = current.branch
+		const refuse = (reason: string) =>
+			new GraphMutationError({
+				message: `${label} has materialized code; cannot change branch to '${to}': ${reason}`,
+			})
+		if (current.pr && updates.pr !== null)
+			return yield* refuse(
+				`a pull request is recorded for branch '${from}' and its head stays on that remote branch; pass --clear-pr with --branch to rename anyway`,
+			)
+		if (!(yield* fs.isDirectory(checkout)))
+			return yield* refuse(`checkout ${checkout} is missing`)
+		const git = checkoutGit(fs, checkout)
+		const valid = yield* git(["check-ref-format", "--branch", to])
+		if (valid.exitCode !== 0)
+			return yield* refuse("it is not a valid Git branch name")
+		if (yield* gitOperationInProgress(fs, git))
+			return yield* refuse("a Git operation is in progress in the checkout")
+		const head = yield* git(["symbolic-ref", "--quiet", "HEAD"])
+		const headRef = head.exitCode === 0 ? head.stdout.trim() : null
+		if (headRef === `refs/heads/${to}`)
+			return { checkout, from, to, mode: "record" } as BranchRenamePlan
+		if (headRef !== `refs/heads/${from}`)
+			return yield* refuse(
+				`checkout is not on declared branch '${from}' or on '${to}'`,
+			)
+		// List refs exactly: on case-insensitive filesystems a lookup of a
+		// case-variant name can resolve the old branch's loose ref.
+		if (from.toLowerCase() !== to.toLowerCase()) {
+			const refs = yield* git([
+				"for-each-ref",
+				"--format=%(refname)",
+				"refs/heads/",
+			])
+			if (refs.stdout.split("\n").includes(`refs/heads/${to}`))
+				return yield* refuse(`branch '${to}' already exists`)
+		}
+		return { checkout, from, to, mode: "rename" } as BranchRenamePlan
+	})
+
+const moveBranch = (
+	git: ReturnType<typeof checkoutGit>,
+	from: string,
+	to: string,
+) =>
+	Effect.gen(function* () {
+		const run = (args: readonly string[]) =>
+			git(args).pipe(
+				Effect.flatMap((result) =>
+					result.exitCode === 0
+						? Effect.succeed(result)
+						: Effect.fail(
+								new GraphMutationError({
+									message: `git ${args.join(" ")} failed: ${result.stderr.trim()}`,
+								}),
+							),
+				),
+			)
+		if (from.toLowerCase() !== to.toLowerCase()) {
+			yield* run(["branch", "-m", from, to])
+			return
+		}
+		// Case-only renames fail on case-insensitive filesystems because the
+		// loose ref of the old name satisfies the existence check for the new one.
+		const temporary = `${from}-agency-rename-${crypto.randomUUID().slice(0, 8)}`
+		yield* run(["branch", "-m", from, temporary])
+		yield* run(["branch", "-m", temporary, to]).pipe(
+			Effect.tapError(() =>
+				run(["branch", "-m", temporary, from]).pipe(Effect.ignore),
+			),
+		)
+	})
+
+const upstreamMerge = (git: ReturnType<typeof checkoutGit>, branch: string) =>
+	git(["config", "--get", `branch.${branch}.merge`]).pipe(
+		Effect.map((result) =>
+			result.exitCode === 0 ? result.stdout.trim() || null : null,
+		),
+	)
+
+const applyBranchRename = (plan: BranchRenamePlan) =>
+	Effect.gen(function* () {
+		const base = {
+			from: plan.from,
+			to: plan.to,
+			checkout: plan.checkout,
+			upstream: null,
+		}
+		if (plan.mode === "record")
+			return { ...base, mode: "recorded" } as BranchRenameOutcome
+		const git = checkoutGit(yield* FileSystemService, plan.checkout)
+		yield* moveBranch(git, plan.from, plan.to)
+		const merge = yield* upstreamMerge(git, plan.to)
+		if (merge !== `refs/heads/${plan.from}`)
+			return { ...base, mode: "renamed" } as BranchRenameOutcome
+		const remote = yield* git(["config", "--get", `branch.${plan.to}.remote`])
+		yield* git(["config", `branch.${plan.to}.merge`, `refs/heads/${plan.to}`])
+		return {
+			...base,
+			mode: "renamed",
+			upstream: {
+				remote: remote.exitCode === 0 ? remote.stdout.trim() || null : null,
+				from: merge,
+				to: `refs/heads/${plan.to}`,
+			},
+		} as BranchRenameOutcome
+	})
+
+const revertBranchRename = (outcome: BranchRenameOutcome) =>
+	Effect.gen(function* () {
+		if (outcome.mode !== "renamed") return
+		const git = checkoutGit(yield* FileSystemService, outcome.checkout)
+		if (outcome.upstream)
+			yield* git([
+				"config",
+				`branch.${outcome.to}.merge`,
+				outcome.upstream.from,
+			])
+		yield* moveBranch(git, outcome.to, outcome.from)
+	}).pipe(Effect.ignore)
+
+/** Write a document after renaming its branch, reverting the rename on failure. */
+const writeWithBranchRename = (
+	plan: BranchRenamePlan | undefined,
+	write: Effect.Effect<void, GraphMutationError | RevisionConflictError>,
+) =>
+	Effect.gen(function* () {
+		if (!plan) {
+			yield* write
+			return undefined
+		}
+		const outcome = yield* applyBranchRename(plan)
+		yield* write.pipe(Effect.tapError(() => revertBranchRename(outcome)))
+		return outcome
+	})
+
 const materializedTopologyChange = (
 	label: string,
 	documentPath: string,
@@ -282,22 +490,23 @@ const materializedTopologyChange = (
 		readonly repos?: readonly RepositoryReference[]
 		readonly branch: string
 		readonly base: string
+		readonly pr?: unknown
 	},
 	updates: {
 		readonly repo?: string
 		readonly repos?: readonly RepositoryReference[] | null
 		readonly branch?: string
 		readonly base?: string
+		readonly pr?: string | null
 	},
 	root: string,
 ) =>
 	Effect.gen(function* () {
 		const fs = yield* FileSystemService
 		const codePath = join(dirname(documentPath), "code")
-		if (!(yield* fs.isDirectory(codePath))) return
+		if (!(yield* fs.isDirectory(codePath))) return undefined
 		const otherTopologyChange =
 			(updates.repo !== undefined && updates.repo !== current.repo) ||
-			(updates.branch !== undefined && updates.branch !== current.branch) ||
 			(updates.repos !== undefined &&
 				JSON.stringify(updates.repos ?? []) !==
 					JSON.stringify(current.repos ?? []))
@@ -306,29 +515,24 @@ const materializedTopologyChange = (
 				message: `${label} has materialized code; remove its worktree with Agency before changing execution metadata`,
 			})
 		}
-		if (updates.base === undefined || updates.base === current.base) return
-		const base = updates.base
 		const checkout = join(codePath, current.repo)
+		const branchChange =
+			updates.branch !== undefined && updates.branch !== current.branch
+		const baseChange =
+			updates.base !== undefined && updates.base !== current.base
+		if (branchChange && baseChange)
+			return yield* new GraphMutationError({
+				message: `${label} has materialized code; change its branch and base in separate updates`,
+			})
+		if (branchChange)
+			return yield* planBranchRename(label, checkout, current, updates)
+		if (!baseChange) return undefined
+		const base = updates.base!
 		const refuse = (reason: string) =>
 			new GraphMutationError({
 				message: `${label} has materialized code; cannot change base to '${base}': ${reason}`,
 			})
-		const git = (args: readonly string[]) =>
-			fs
-				.runCommand(["git", ...args], {
-					cwd: checkout,
-					captureOutput: true,
-					timeoutMs: 10_000,
-				})
-				.pipe(
-					Effect.mapError(
-						(cause) =>
-							new GraphMutationError({
-								message: `Failed to inspect checkout ${checkout}`,
-								cause,
-							}),
-					),
-				)
+		const git = checkoutGit(fs, checkout)
 		if (!(yield* fs.isDirectory(checkout)))
 			return yield* refuse(`checkout ${checkout} is missing`)
 		const head = yield* git(["symbolic-ref", "--quiet", "HEAD"])
@@ -339,21 +543,8 @@ const materializedTopologyChange = (
 			return yield* refuse(
 				`checkout is not on declared branch '${current.branch}'`,
 			)
-		const gitDir = yield* git([
-			"rev-parse",
-			"--path-format=absolute",
-			"--git-dir",
-		])
-		const gitDirPath = gitDir.stdout.trim()
-		for (const marker of [
-			"rebase-merge",
-			"rebase-apply",
-			"MERGE_HEAD",
-			"CHERRY_PICK_HEAD",
-		]) {
-			if (gitDirPath && (yield* fs.exists(join(gitDirPath, marker))))
-				return yield* refuse("a Git operation is in progress in the checkout")
-		}
+		if (yield* gitOperationInProgress(fs, git))
+			return yield* refuse("a Git operation is in progress in the checkout")
 		const dirty = yield* gitStatusDirty((args) =>
 			git(args).pipe(
 				Effect.map((status) => (status.exitCode === 0 ? status.stdout : null)),
@@ -408,6 +599,7 @@ const materializedTopologyChange = (
 			return yield* refuse(
 				`HEAD contains ${describeForeignBranches(relationship.foreign)}, which '${shortRef(baseRef)}' does not contain; rebase the branch onto it first (agency rebase --onto ${base})`,
 			)
+		return undefined
 	})
 
 const baseHistoryHeading = "## Base History"
@@ -546,15 +738,22 @@ export class GraphMutationService extends Context.Service<GraphMutationService>(
 								"Reopen non-PR completed work before recording a pull request",
 						})
 					}
-					if (checkoutTopologyChange && "repo" in record.data) {
-						yield* materializedTopologyChange(
-							`Task '${id}'`,
-							record.path,
-							record.data,
-							updates,
-							root,
-						)
-					}
+					if (
+						updates.branch !== undefined &&
+						"branch" in record.data &&
+						updates.branch !== record.data.branch
+					)
+						yield* assertBranchPolicy(updates.branch, root)
+					const branchRename =
+						checkoutTopologyChange && "repo" in record.data
+							? yield* materializedTopologyChange(
+									`Task '${id}'`,
+									record.path,
+									record.data,
+									updates,
+									root,
+								)
+							: undefined
 					const data: TaskData = yield* decode(
 						TaskFrontmatter,
 						{
@@ -636,12 +835,18 @@ export class GraphMutationService extends Context.Service<GraphMutationService>(
 							})
 						return result(root, "task.update", "task", id, [])
 					}
-					yield* applyWritePlan({
-						root,
-						preconditions: [precondition(record, ifRevision)],
-						writes: [{ path: record.path, content }],
-					})
-					return result(root, "task.update", "task", id, [record.path])
+					const renamed = yield* writeWithBranchRename(
+						branchRename,
+						applyWritePlan({
+							root,
+							preconditions: [precondition(record, ifRevision)],
+							writes: [{ path: record.path, content }],
+						}),
+					)
+					return {
+						...result(root, "task.update", "task", id, [record.path]),
+						...(renamed ? { branchRename: renamed } : {}),
+					}
 				}),
 
 			updatePhase: (
@@ -669,15 +874,20 @@ export class GraphMutationService extends Context.Service<GraphMutationService>(
 						"branch",
 						"base",
 					].some((key) => updates[key as keyof PhaseUpdates] !== undefined)
-					if (checkoutTopologyChange) {
-						yield* materializedTopologyChange(
-							`Phase '${id}'`,
-							record.path,
-							record.data,
-							updates,
-							root,
-						)
-					}
+					if (
+						updates.branch !== undefined &&
+						updates.branch !== record.data.branch
+					)
+						yield* assertBranchPolicy(updates.branch, root)
+					const branchRename = checkoutTopologyChange
+						? yield* materializedTopologyChange(
+								`Phase '${id}'`,
+								record.path,
+								record.data,
+								updates,
+								root,
+							)
+						: undefined
 					if (updates.pr && record.data.completion) {
 						return yield* new GraphMutationError({
 							message:
@@ -757,12 +967,18 @@ export class GraphMutationService extends Context.Service<GraphMutationService>(
 							})
 						return result(root, "phase.update", "phase", id, [])
 					}
-					yield* applyWritePlan({
-						root,
-						preconditions: [precondition(record, ifRevision)],
-						writes: [{ path: record.path, content }],
-					})
-					return result(root, "phase.update", "phase", id, [record.path])
+					const renamed = yield* writeWithBranchRename(
+						branchRename,
+						applyWritePlan({
+							root,
+							preconditions: [precondition(record, ifRevision)],
+							writes: [{ path: record.path, content }],
+						}),
+					)
+					return {
+						...result(root, "phase.update", "phase", id, [record.path]),
+						...(renamed ? { branchRename: renamed } : {}),
+					}
 				}),
 
 			recordRebasedBase: (

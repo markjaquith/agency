@@ -252,6 +252,12 @@ const actionPresentation: Record<
 		icon: "󰃻",
 		color: macchiato.yellow,
 	},
+	"branch-rename": {
+		description:
+			"Rename this execution branch locally (case-only safe) and record it; also records a branch already renamed in the checkout.",
+		icon: "󰑕",
+		color: macchiato.mauve,
+	},
 	"rebase-continue": {
 		description:
 			"Continue the stopped rebase after resolving and staging conflicts.",
@@ -448,6 +454,7 @@ export const actionGroups = [
 		actions: [
 			"push",
 			"rebase",
+			"branch-rename",
 			"rebase-continue",
 			"rebase-abort",
 			"sync",
@@ -963,6 +970,7 @@ export const actActions = (
 	const recordedPr = "pr" in node.data ? node.data.pr : null
 	const prUrl = typeof recordedPr === "string" ? recordedPr : recordedPr?.url
 	const base = "base" in node.data ? node.data.base : "main"
+	const branch = "branch" in node.data ? node.data.branch : ""
 	const preferredRepo = "repo" in node.data ? node.data.repo : undefined
 	const details = (
 		id: string,
@@ -1142,6 +1150,49 @@ export const actActions = (
 						onWarnings: (items) => warnings.push(...items),
 					}),
 					warnings,
+				}
+			},
+		),
+		action(
+			{
+				...details(
+					"branch-rename",
+					"Rename branch",
+					noExecution ??
+						(parent && "review" in parent.data
+							? "Review tasks do not have delivery branches"
+							: terminal
+								? "Item is terminal"
+								: !checkoutState
+									? "Local checkout is not materialized; update the branch metadata directly"
+									: prUrl
+										? "Item has a recorded PR whose head is the current branch"
+										: null),
+				),
+				inputs: [input("branch", "New branch name")],
+			},
+			"<branch>",
+			(p) => p.text("New branch name", branch),
+			(name) => {
+				const update = {
+					...options,
+					subcommand: "update",
+					args,
+					branch: name,
+					ifRevision: node.data.sha256,
+				}
+				return {
+					command: [
+						"agency",
+						target.phaseId ? "phase" : "task",
+						"update",
+						...args,
+						"--branch",
+						name,
+						"--if-revision",
+						node.data.sha256,
+					],
+					run: target.phaseId ? phase(update) : task(update),
 				}
 			},
 		),

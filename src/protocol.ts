@@ -129,6 +129,12 @@ const errorMetadata: Readonly<Record<string, ErrorMetadata>> = {
 		remediation:
 			"Fix the workbase branchNameCommand or pass an explicit --branch.",
 	},
+	BranchPolicyError: {
+		code: "BRANCH_POLICY_VIOLATION",
+		retryable: false,
+		remediation:
+			"Choose a branch that satisfies the workbase branchPolicy, or fix branchNameCommand output.",
+	},
 	ProcessError: { code: "PROCESS_ERROR", retryable: true },
 	RuntimeError: {
 		code: "RUNTIME_ERROR",

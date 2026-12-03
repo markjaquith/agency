@@ -17,7 +17,14 @@ import {
 	buildValidationEvidence,
 	normalizeRecalledContext,
 } from "../workbase/execution-contract"
-import { resolveBranchName } from "../workbase/branch-name-command"
+import {
+	resolveBranchName,
+	resolveTicketChangeBranch,
+} from "../workbase/branch-name-command"
+import { FileSystemService } from "../services/FileSystemService"
+import { TicketService } from "../services/TicketService"
+import type { TicketReference } from "../tickets/provider"
+import { dirname, join } from "node:path"
 import {
 	resolveDependencySelector,
 	resolveTaskSelector,
@@ -95,6 +102,61 @@ const defaultInteraction = (
 		),
 })
 
+const urlsIn = (text: string) =>
+	(text.match(/https?:\/\/[^\s<>()"']+/g) ?? []).map((url) =>
+		url.replace(/[.,;:!?]+$/, ""),
+	)
+
+const missingTicketWarnings = (
+	id: string,
+	candidates: readonly string[],
+	recognize: (url: string) => TicketReference | null,
+) =>
+	[...new Set(candidates)].flatMap((url) => {
+		const ticket = recognize(url)
+		return ticket
+			? [
+					`No --ticket-url was given, but ${url} is ${ticket.provider} ticket ${ticket.key}; the task and its branch were created without ticket context. Record it with: agency task update ${id} --ticket-url ${url}`,
+				]
+			: []
+	})
+
+/** Decide how a ticket change affects the task's recorded branch. */
+const ticketChangeBranch = (
+	id: string,
+	ticketUrl: string | null,
+	root: string,
+) =>
+	Effect.gen(function* () {
+		const record = yield* (yield* TaskService).show(id, root)
+		if (ticketUrl === record.data.ticketUrl) return undefined
+		if ("phases" in record.data) {
+			const { config } = yield* (yield* WorkbaseService).loadConfig(root)
+			return config.branchNameCommand && record.data.phases.length
+				? {
+						previousBranch: undefined,
+						branch: undefined,
+						warnings: [
+							`Phase branches were resolved with the previous ticket context and were not changed; update them with agency phase update --branch if needed.`,
+						],
+					}
+				: undefined
+		}
+		if (!("branch" in record.data)) return undefined
+		return yield* resolveTicketChangeBranch({
+			taskId: id,
+			repo: record.data.repo,
+			base: record.data.base,
+			branch: record.data.branch,
+			previousTicketUrl: record.data.ticketUrl,
+			ticketUrl,
+			materialized: yield* (yield* FileSystemService).isDirectory(
+				join(dirname(record.path), "code"),
+			),
+			startPath: root,
+		})
+	})
+
 export const task = (
 	options: TaskOptions,
 	interaction?: TaskInteraction,
@@ -107,6 +169,7 @@ export const task = (
 		const workbase = yield* WorkbaseService
 		const mutations = yield* GraphMutationService
 		const reviews = yield* ReviewService
+		const tickets = yield* TicketService
 		const { log } = createLoggers(options)
 		const cwd = options.cwd ?? process.cwd()
 
@@ -196,18 +259,18 @@ export const task = (
 				}
 
 				const base = options.base ?? "main"
-				const branch =
-					multiPhase || options.branch
-						? options.branch
-						: yield* resolveBranchName({
-								id,
-								taskId: id,
-								ticketUrl,
-								repo: repo!,
-								base,
-								defaultBranch: `task/${id}`,
-								startPath: cwd,
-							})
+				const branch = multiPhase
+					? options.branch
+					: yield* resolveBranchName({
+							id,
+							taskId: id,
+							ticketUrl,
+							repo: repo!,
+							base,
+							defaultBranch: `task/${id}`,
+							explicit: options.branch,
+							startPath: cwd,
+						})
 				const record = yield* tasks.create(
 					{
 						id,
@@ -297,7 +360,7 @@ export const task = (
 					: undefined
 				const ticketUrl = options.ticketUrl?.trim() || null
 				const branch =
-					multiPhase || review || options.branch
+					multiPhase || review
 						? options.branch
 						: yield* resolveBranchName({
 								id,
@@ -306,6 +369,7 @@ export const task = (
 								repo: repo!,
 								base,
 								defaultBranch: `task/${id}`,
+								explicit: options.branch,
 								startPath: cwd,
 							})
 				const record = yield* tasks.create(
@@ -339,6 +403,16 @@ export const task = (
 							recalledContext,
 						})
 					: null
+				const warnings = ticketUrl
+					? []
+					: missingTicketWarnings(
+							record.id,
+							[
+								...(options.authoritativeSources ?? []),
+								...urlsIn(options.description ?? ""),
+							],
+							tickets.recognize,
+						)
 				const { content: _, ...created } = record
 				const output = {
 					...created,
@@ -347,11 +421,15 @@ export const task = (
 					validation,
 					evidence,
 					recalledContext,
+					warnings,
 				}
 				log(
 					options.json
 						? JSON.stringify(output, null, 2)
-						: `Created task '${record.id}'`,
+						: [
+								`Created task '${record.id}'`,
+								...warnings.map((warning) => `Warning: ${warning}`),
+							].join("\n"),
 				)
 				return
 			}
@@ -371,17 +449,16 @@ export const task = (
 				const source = yield* resolveTaskSelector(sourceSelector, cwd)
 				const ticketUrl = options.ticketUrl?.trim() || null
 				const base = options.base ?? "main"
-				const branch =
-					options.branch ??
-					(yield* resolveBranchName({
-						id,
-						taskId: id,
-						ticketUrl,
-						repo: options.repo,
-						base,
-						defaultBranch: `task/${id}`,
-						startPath: source.root,
-					}))
+				const branch = yield* resolveBranchName({
+					id,
+					taskId: id,
+					ticketUrl,
+					repo: options.repo,
+					base,
+					defaultBranch: `task/${id}`,
+					explicit: options.branch,
+					startPath: source.root,
+				})
 				const output = yield* tasks.handoff(
 					{
 						sourceTaskId: source.taskId,
@@ -514,28 +591,59 @@ export const task = (
 					options.args[0],
 					cwd,
 				)
-				const output = yield* mutations.updateTask(
+				const ticketUrl = options.clearTicket
+					? null
+					: options.ticketUrl === undefined
+						? undefined
+						: options.ticketUrl.trim() || null
+				const ticketBranch =
+					ticketUrl !== undefined && options.branch === undefined
+						? yield* ticketChangeBranch(id, ticketUrl, root)
+						: undefined
+				const updated = yield* mutations.updateTask(
 					id,
 					{
 						description: options.clearDescription ? null : options.description,
-						ticketUrl: options.clearTicket ? null : options.ticketUrl,
+						ticketUrl,
 						repo: options.repo,
 						repos: options.clearReferences
 							? null
 							: options.references === undefined
 								? undefined
 								: parseRepositoryReferences(options.references),
-						branch: options.branch,
+						branch: options.branch ?? ticketBranch?.branch,
 						base: options.base,
 						pr: options.clearPr ? null : options.prUrl,
 					},
 					root,
 					options.ifRevision,
 				)
+				const warnings = ticketBranch?.warnings ?? []
+				const output = {
+					...updated,
+					...(ticketBranch?.branch
+						? {
+								branchResolution: {
+									previous: ticketBranch.previousBranch,
+									branch: ticketBranch.branch,
+									reason: "ticket-changed",
+								},
+							}
+						: {}),
+					warnings,
+				}
 				log(
 					options.json
 						? JSON.stringify(output, null, 2)
-						: `Updated task '${id}'`,
+						: [
+								`Updated task '${id}'`,
+								...(ticketBranch?.branch
+									? [
+											`Re-resolved branch '${ticketBranch.previousBranch}' to '${ticketBranch.branch}' for the new ticket`,
+										]
+									: []),
+								...warnings.map((warning) => `Warning: ${warning}`),
+							].join("\n"),
 				)
 				return
 			}
@@ -684,10 +792,14 @@ Handoff options:
 
 Update options:
   --ticket-url <url> / --clear-ticket
+                        Re-resolves a branchNameCommand branch of an
+                        unmaterialized single-phase task
   --description <text> / --clear-description
   --repo <alias>        Replace the writable repository
   --reference <alias>:<ref> / --clear-references
-  --branch <name>       Replace the working branch
+  --branch <name>       Replace the working branch; renames a materialized
+                        checkout's local branch (refused while a PR is recorded
+                        unless --clear-pr is also given)
   --base <name>         Replace the base branch
   --pr-url <url> / --clear-pr
 

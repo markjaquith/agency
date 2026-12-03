@@ -229,6 +229,35 @@ remain `task/<id>` and phase branches default to `task/<task-id>-<phase-id>`.
 Callers should omit `--branch` when they want the workbase policy; do not pass a
 hard-coded value merely to reproduce Agency's built-in default.
 
+Because `{ticket}` falls back to the ID, pass `--ticket-url` on `task create`
+itself. When it is omitted but an `--authoritative-source` or the description
+contains a URL a ticket provider recognizes (Jira or GitHub issues), the JSON
+result's `warnings` names the URL and the `task update --ticket-url` command to
+record it. `agency task update --ticket-url` (or `--clear-ticket`) on a
+single-phase task re-resolves its branch, reported as `branchResolution`, only
+when rerunning `branchNameCommand` with the previous ticket context reproduces
+the recorded branch (so it was not an explicit choice) and the task has no
+materialized code. Otherwise the branch is kept and `warnings` explains why; for
+a materialized task it includes the `--branch` rename command. An explicit
+`--branch` in the same update always wins. Phase branches are not re-resolved.
+
+### Branch Policy
+
+Workbases can opt into lowercase execution branches, for repositories whose
+hooks reject uppercase branch names:
+
+```json
+{
+	"version": 2,
+	"branchPolicy": { "lowercase": true }
+}
+```
+
+With the policy, built-in defaults (`task/<id>`, `task/<task-id>-<phase-id>`) are
+lowercased, while explicit `--branch` values and `branchNameCommand` output that
+are not lowercase fail with `BRANCH_POLICY_VIOLATION` rather than being
+rewritten. Without `branchPolicy`, branch names are unchanged.
+
 ### Custom Worktree Command
 
 Git workbases create worktrees with Git. Set `worktreeCreateCommand` to an
@@ -1454,8 +1483,24 @@ agency task dependency <add|remove> [task] <dependency> [--json]
 
 Task updates can replace or clear descriptions, tickets, repository references,
 and pull request URLs, or replace writable repository, branch, and base metadata.
-Repository, reference, and branch changes refuse to run while code is
-materialized. A base change is allowed on a materialized task or phase only when
+Repository and reference changes refuse to run while code is materialized.
+
+A branch change on a materialized task or phase renames the local branch in its
+checkout and records the new name in one rollback-capable mutation: if the
+document write fails, the Git rename is reverted. Case-only renames go through a
+temporary name so they work on case-insensitive filesystems. When the branch's
+upstream merge ref pointed at the old remote branch, it is retargeted to the new
+name on the same remote; the remote branch itself is not renamed, and the next
+`agency push` publishes the new name. If the checkout is already on the requested
+branch (renamed outside Agency), the change is only recorded. The rename refuses
+when the checkout is on neither branch, a rebase or merge is in progress, the
+target branch already exists, the base changes in the same update, or a pull
+request is recorded, since that PR's head stays on the old remote branch; pass
+`--clear-pr` with `--branch` to rename anyway. JSON output reports the
+`branchRename` outcome. `agency act` offers this as **Rename branch**
+(`branch-rename`) for materialized, non-terminal execution units.
+
+A base change is allowed on a materialized task or phase only when
 its checkout is on the declared branch, clean, has no rebase or merge in
 progress, and HEAD is built on the new base (the delivery remote's tracking
 ref, or the local branch when no tracking ref exists) by the same rule as
