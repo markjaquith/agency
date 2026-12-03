@@ -4,7 +4,7 @@ import { FileSystemService } from "./FileSystemService"
 import { GraphMutationService } from "./GraphMutationService"
 import { PhaseService } from "./PhaseService"
 import { TaskService } from "./TaskService"
-import { isDirtyGitStatus } from "./VersionControlService"
+import { gitStatusDirty } from "./VersionControlService"
 import { WorkbaseService } from "./WorkbaseService"
 import { RevisionConflictError } from "../workbase/document-revision"
 
@@ -238,13 +238,7 @@ const inspectCheckout = (target: RebaseTarget, startPath: string) =>
 				)
 		})
 		const requireClean = Effect.gen(function* () {
-			const status = yield* git([
-				"status",
-				"--porcelain=v1",
-				"-z",
-				"--untracked-files=all",
-			])
-			if (isDirtyGitStatus(status))
+			if (yield* gitStatusDirty(git))
 				return yield* fail(
 					`Checkout ${checkout} has uncommitted changes; commit or discard them first`,
 				)

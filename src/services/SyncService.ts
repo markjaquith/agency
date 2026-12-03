@@ -149,6 +149,16 @@ const isCommitId = (ref: string) => /^[0-9a-f]{40,64}$/i.test(ref)
 const originRef = (ref: string) =>
 	ref.replace(/^refs\/remotes\/origin\//, "").replace(/^origin\//, "")
 
+/** Selects the `git ls-remote` lines that a single ref pattern would print. */
+const matchingRemoteRefs = (output: string, pattern: string) =>
+	output
+		.split("\n")
+		.filter((line) => {
+			const ref = line.split("\t")[1]?.trim() ?? ""
+			return ref === pattern || ref.endsWith(`/${pattern}`)
+		})
+		.join("\n")
+
 const GITHUB_PR_FIELDS =
 	"number,state,title,isDraft,headRefName,baseRefName,headRepository,url,mergedAt,mergeCommit,mergeable"
 
@@ -414,6 +424,49 @@ export class SyncService extends Context.Service<SyncService>()("SyncService", {
 								}),
 							),
 						)
+				// `git ls-remote` lists every advertised ref before filtering locally,
+				// which costs seconds per call on large remotes; query each remote once
+				// for all review sources.
+				const remoteRefKey = (remote: string, ref: string) =>
+					JSON.stringify([remote, ref])
+				const queryRemoteRefs = (
+					requests: readonly {
+						readonly remote: string
+						readonly ref: string
+					}[],
+				) =>
+					Effect.gen(function* () {
+						const refsByRemote = new Map<string, Set<string>>()
+						for (const { remote, ref } of requests) {
+							const refs = refsByRemote.get(remote) ?? new Set<string>()
+							refs.add(ref)
+							refsByRemote.set(remote, refs)
+						}
+						const results = new Map<
+							string,
+							Effect.Success<ReturnType<typeof runExternal>>
+						>()
+						yield* Effect.forEach(
+							refsByRemote,
+							([remote, refs]) =>
+								runExternal(["git", "ls-remote", remote, ...refs]).pipe(
+									Effect.map((listed) => {
+										for (const ref of refs)
+											results.set(
+												remoteRefKey(remote, ref),
+												listed.exitCode === 0
+													? {
+															...listed,
+															stdout: matchingRemoteRefs(listed.stdout, ref),
+														}
+													: listed,
+											)
+									}),
+								),
+							{ concurrency: 8 },
+						)
+						return results
+					})
 				const listRegistered = (repositoryPath: string) =>
 					Effect.gen(function* () {
 						if (registeredByRepository.has(repositoryPath))
@@ -583,33 +636,36 @@ export class SyncService extends Context.Service<SyncService>()("SyncService", {
 						}
 					}
 				}
-				const reviewSourceQueries = new Map(
-					yield* Effect.forEach(
-						reviewRecords,
-						(task) =>
-							Effect.gen(function* () {
-								if (!("review" in task.data)) return [task.id, null] as const
-								const repositoryPath = join(
-									root,
-									"repos",
-									task.data.review.repo,
-								)
-								const remote = yield* backend.remoteUrl(
-									repositoryPath,
-									"origin",
-								)
-								const source = yield* runExternal([
-									"git",
-									"ls-remote",
-									remote ?? "origin",
+				const reviewSourceRequests = yield* Effect.forEach(
+					reviewRecords,
+					(task) =>
+						Effect.gen(function* () {
+							if (!("review" in task.data)) return null
+							const remote = yield* backend.remoteUrl(
+								join(root, "repos", task.data.review.repo),
+								"origin",
+							)
+							return {
+								taskId: task.id,
+								remote: remote ?? "origin",
+								ref:
 									task.data.review.source.kind === "pull-request"
 										? task.data.review.source.fetchRef
 										: originRef(task.data.review.source.ref),
-								])
-								return [task.id, source] as const
-							}),
-						{ concurrency: 8 },
+							}
+						}),
+					{ concurrency: 8 },
+				).pipe(
+					Effect.map((requests) =>
+						requests.filter((request) => request !== null),
 					),
+				)
+				const reviewSources = yield* queryRemoteRefs(reviewSourceRequests)
+				const reviewSourceQueries = new Map(
+					reviewSourceRequests.map(({ taskId, remote, ref }) => [
+						taskId,
+						reviewSources.get(remoteRefKey(remote, ref)) ?? null,
+					]),
 				)
 				const executionTotal = records.length + reviewRecords.length
 				let reconciledExecutions = 0

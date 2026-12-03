@@ -11,7 +11,7 @@ interface ContextOptions extends BaseCommandOptions {
 	readonly target?: string
 	readonly compact?: boolean
 	readonly full?: boolean
-	readonly include?: readonly ("ticket" | "runtime")[]
+	readonly include?: readonly ("ticket" | "runtime" | "review-source")[]
 	readonly json?: boolean
 }
 
@@ -55,7 +55,9 @@ export const context = (options: ContextOptions = {}) =>
 		const { log } = createLoggers(options)
 		const result = yield* service.get({
 			...options,
-			include: options.include?.filter((layer) => layer === "ticket"),
+			include: options.include?.filter(
+				(layer) => layer === "ticket" || layer === "review-source",
+			),
 		})
 		if (!options.include?.includes("runtime")) {
 			log(JSON.stringify(result, null, 2))
@@ -102,6 +104,8 @@ Options:
   --full              Include prose bodies and low-level VCS details
   --include ticket    Include live status of the target's ticketUrl
   --include runtime   Reconcile the execution unit's runtime binding (Herdr)
+  --include review-source
+                      Query the remote for a review task's current source commit
   --epic <id>         Select an epic
   --task <id>         Select a task
   --phase <id>        Select a phase together with --task

@@ -152,6 +152,21 @@ describe("ReviewService", () => {
 		expect(context.authority.references).toHaveLength(1)
 		expect(context.authority.documents?.writable).toEqual([created.path])
 		expect(context.pr).toEqual({ url: null, state: "none" })
+		expect(context.review).not.toHaveProperty("sourceObservation")
+		const observed = await runTestEffect(
+			ContextService.pipe(
+				Effect.flatMap((service) =>
+					service.get({
+						target: "review",
+						cwd: root,
+						include: ["review-source"],
+					}),
+				),
+			),
+		)
+		expect(observed.review).toMatchObject({
+			sourceObservation: { available: true, commit: original },
+		})
 
 		const graph = await runTestEffect(
 			GraphService.pipe(

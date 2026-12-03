@@ -5,7 +5,7 @@ import { EpicService, type EpicRecord } from "./EpicService"
 import { FileSystemService } from "./FileSystemService"
 import { PhaseService, type PhaseRecord } from "./PhaseService"
 import { TaskService } from "./TaskService"
-import { isDirtyGitStatus } from "./VersionControlService"
+import { gitStatusDirty } from "./VersionControlService"
 import { WorkbaseService } from "./WorkbaseService"
 import {
 	EntityId,
@@ -349,13 +349,12 @@ const materializedTopologyChange = (
 			if (gitDirPath && (yield* fs.exists(join(gitDirPath, marker))))
 				return yield* refuse("a Git operation is in progress in the checkout")
 		}
-		const status = yield* git([
-			"status",
-			"--porcelain=v1",
-			"-z",
-			"--untracked-files=all",
-		])
-		if (status.exitCode !== 0 || isDirtyGitStatus(status.stdout))
+		const dirty = yield* gitStatusDirty((args) =>
+			git(args).pipe(
+				Effect.map((status) => (status.exitCode === 0 ? status.stdout : null)),
+			),
+		)
+		if (dirty !== false)
 			return yield* refuse("checkout has uncommitted changes")
 		const { config } = yield* (yield* WorkbaseService).loadConfig(root)
 		const remote = config.delivery?.remote ?? "origin"

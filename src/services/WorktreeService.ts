@@ -18,10 +18,7 @@ import type { BaseCommandOptions } from "../utils/command"
 import { createLoggers } from "../utils/effect"
 import { createProgress } from "../utils/progress"
 import { withWorktreeLocks } from "./WorktreeLock"
-import {
-	isDirtyGitStatus,
-	VersionControlService,
-} from "./VersionControlService"
+import { gitStatusDirty, VersionControlService } from "./VersionControlService"
 import type {
 	RegisteredWorkspace,
 	VersionControlBackend,
@@ -649,26 +646,20 @@ const inspectExecution = (
 				direct?.branch === branchRef
 			const actual = atPath ?? direct ?? branchElsewhere
 			const actualExists = actual ? yield* fs.isDirectory(actual.path) : false
-			const status =
+			const dirty =
 				actual && actualExists
-					? yield* fs.runCommand(
-							[
-								"git",
-								"-C",
-								actual.path,
-								"status",
-								"--porcelain=v1",
-								"-z",
-								"--untracked-files=all",
-							],
-							{ captureOutput: true },
+					? yield* gitStatusDirty((args) =>
+							fs
+								.runCommand(["git", "-C", actual.path, ...args], {
+									captureOutput: true,
+								})
+								.pipe(
+									Effect.map((result) =>
+										result.exitCode === 0 ? result.stdout : null,
+									),
+								),
 						)
 					: null
-			const dirty = status
-				? status.exitCode === 0
-					? isDirtyGitStatus(status.stdout)
-					: null
-				: null
 			const expectedRef = "branch" in checkout ? checkout.branch : checkout.ref
 			const expected = yield* fs.runCommand(
 				[
@@ -2230,24 +2221,24 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 								}
 							}
 							if (checkoutExists) {
-								const status = yield* fs.runCommand(
-									[
-										"git",
-										"-C",
-										checkoutPath,
-										"status",
-										"--porcelain=v1",
-										"-z",
-										"--untracked-files=all",
-									],
-									{ captureOutput: true },
+								const dirty = yield* gitStatusDirty((args) =>
+									fs
+										.runCommand(["git", "-C", checkoutPath, ...args], {
+											captureOutput: true,
+										})
+										.pipe(
+											Effect.flatMap((status) =>
+												status.exitCode === 0
+													? Effect.succeed(status.stdout)
+													: Effect.fail(
+															new WorktreeError({
+																message: `Failed to remove worktree for '${alias}': checkout cleanliness could not be verified: ${status.stderr.trim() || `git status exited with code ${status.exitCode}`}`,
+															}),
+														),
+											),
+										),
 								)
-								if (status.exitCode !== 0) {
-									return yield* new WorktreeError({
-										message: `Failed to remove worktree for '${alias}': checkout cleanliness could not be verified: ${status.stderr.trim() || `git status exited with code ${status.exitCode}`}`,
-									})
-								}
-								if (isDirtyGitStatus(status.stdout)) {
+								if (dirty) {
 									return yield* new WorktreeError({
 										message: `Failed to remove worktree for '${alias}': checkout has uncommitted changes`,
 									})

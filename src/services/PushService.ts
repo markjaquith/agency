@@ -6,7 +6,7 @@ import { TaskService } from "./TaskService"
 import { WorkbaseService } from "./WorkbaseService"
 import { integrateRemoteRemediation, reflogIncludes } from "./git-publication"
 import { parseGitCommits, type PushCommitMetadata } from "./push-validation"
-import { isDirtyGitStatus } from "./VersionControlService"
+import { gitStatusDirty } from "./VersionControlService"
 
 type PushCategory =
 	| "precondition"
@@ -397,14 +397,12 @@ const publishGit = (
 				"inspect",
 			)
 		}
-		const status = yield* git(
-			fs,
-			checkout,
-			["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-			"Failed to inspect Git status",
-			"inspect",
+		const dirty = yield* gitStatusDirty((args) =>
+			git(fs, checkout, args, "Failed to inspect Git status", "inspect").pipe(
+				Effect.map((status) => status.stdout),
+			),
 		)
-		if (isDirtyGitStatus(status.stdout)) {
+		if (dirty) {
 			return yield* pushError(
 				"Cannot publish a dirty Git worktree; commit or discard changes first",
 				"precondition",

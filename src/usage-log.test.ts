@@ -21,6 +21,16 @@ describe("usage logging", () => {
 		expect(usageOutcomeCode({ _tag: "private-customer-id" })).toBe(
 			"COMMAND_FAILED",
 		)
+		expect(usageOutcomeCode({ _tag: "WorktreeError" })).toBe("WORKTREE_ERROR")
+		expect(
+			usageOutcomeCode({
+				_tag: "PushError",
+				protocolCode: "PUSH_PRECONDITION",
+			}),
+		).toBe("PUSH_PRECONDITION")
+		expect(
+			usageOutcomeCode({ _tag: "PushError", protocolCode: "customer data" }),
+		).toBe("COMMAND_FAILED")
 	})
 
 	test("stores versioned privacy-safe events in session order", async () => {

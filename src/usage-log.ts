@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { mkdir } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import { errorEnvelope } from "./protocol"
 
 const USAGE_EVENT_VERSION = 2 as const
 const DEFAULT_RETENTION_DAYS = 90
@@ -38,6 +39,7 @@ export type UsageOutcomeCode =
 	| "FILESYSTEM_ERROR"
 	| "PROCESS_ERROR"
 	| "COMMAND_FAILED"
+	| (string & {})
 
 export interface UsageEvent {
 	readonly commandPath: string
@@ -82,8 +84,11 @@ export const usageOutcomeCode = (error: unknown): UsageOutcomeCode => {
 			return "FILESYSTEM_ERROR"
 		case "ProcessError":
 			return "PROCESS_ERROR"
-		default:
-			return "COMMAND_FAILED"
+		default: {
+			// Record only identifier-shaped protocol codes, never free-form values.
+			const { code } = errorEnvelope(error).error
+			return /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : "COMMAND_FAILED"
+		}
 	}
 }
 
