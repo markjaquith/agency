@@ -1,5 +1,7 @@
 import { Context, Data, Effect, Layer, Schema } from "effect"
 import { dirname, join, relative, resolve } from "node:path"
+import { retryTransientGitFetch } from "./git-fetch"
+import { withRepositoryLocks } from "./RepositoryLock"
 import { FileSystemService } from "./FileSystemService"
 import { GraphMutationService } from "./GraphMutationService"
 import { PhaseService } from "./PhaseService"
@@ -417,16 +419,21 @@ const fetchBases = (checkout: Checkout, bases: readonly string[]) =>
 				.some((line) => line.endsWith(`\trefs/heads/${base}`)),
 		)
 		if (!available.length) return []
-		const fetched = yield* run(
-			[
-				"fetch",
-				"--no-tags",
-				remote,
-				...available.map(
-					(base) => `+refs/heads/${base}:refs/remotes/${remote}/${base}`,
+		const fetched = yield* withRepositoryLocks(
+			[{ alias: checkout.unit.data.repo, repositoryPath: checkout.checkout }],
+			retryTransientGitFetch(
+				run(
+					[
+						"fetch",
+						"--no-tags",
+						remote,
+						...available.map(
+							(base) => `+refs/heads/${base}:refs/remotes/${remote}/${base}`,
+						),
+					],
+					{ timeoutMs: 120_000 },
 				),
-			],
-			{ timeoutMs: 120_000 },
+			),
 		)
 		return fetched.exitCode === 0
 			? []

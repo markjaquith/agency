@@ -32,6 +32,7 @@ export const push = (
 				onProgress: showProgress
 					? (stage) => progress.start(stageMessage[stage])
 					: undefined,
+				onWait: showProgress ? (message) => progress.start(message) : undefined,
 			})
 			.pipe(
 				Effect.tapError(() =>

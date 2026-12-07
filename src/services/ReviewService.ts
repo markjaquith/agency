@@ -2,6 +2,8 @@ import { Data, Effect, Context, Layer } from "effect"
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
+import { retryTransientGitFetch } from "./git-fetch"
+import { withRepositoryLocks } from "./RepositoryLock"
 import { FileSystemService } from "./FileSystemService"
 import { PhaseService } from "./PhaseService"
 import { RepositoryService } from "./RepositoryService"
@@ -140,21 +142,26 @@ const normalizeBranch = (input: string) =>
 		return `refs/heads/${name}`
 	})
 
-const fetchCommit = (repoPath: string, sourceRef: string) =>
+const fetchCommit = (alias: string, repoPath: string, sourceRef: string) =>
 	Effect.gen(function* () {
 		const fs = yield* FileSystemService
 		const temporaryRef = `refs/agency/review-fetch/${process.pid}-${randomUUID()}`
-		const fetched = yield* fs.runCommand(
-			[
-				"git",
-				"-C",
-				repoPath,
-				"fetch",
-				"--no-tags",
-				"origin",
-				`+${sourceRef}:${temporaryRef}`,
-			],
-			{ captureOutput: true },
+		const fetched = yield* withRepositoryLocks(
+			[{ alias, repositoryPath: repoPath }],
+			retryTransientGitFetch(
+				fs.runCommand(
+					[
+						"git",
+						"-C",
+						repoPath,
+						"fetch",
+						"--no-tags",
+						"origin",
+						`+${sourceRef}:${temporaryRef}`,
+					],
+					{ captureOutput: true },
+				),
+			),
 		)
 		if (fetched.exitCode !== 0) {
 			const cleanup = yield* fs.runCommand(
@@ -257,7 +264,7 @@ export class ReviewService extends Context.Service<ReviewService>()(
 							message: "Exactly one review source is required",
 						})
 					}
-					const commit = yield* fetchCommit(repository.path, sourceRef)
+					const commit = yield* fetchCommit(repo, repository.path, sourceRef)
 					return {
 						repo,
 						source,
@@ -325,6 +332,7 @@ export class ReviewService extends Context.Service<ReviewService>()(
 							const latest = {
 								...task.data.review,
 								commit: yield* fetchCommit(
+									task.data.review.repo,
 									repository.path,
 									task.data.review.source.kind === "pull-request"
 										? task.data.review.source.fetchRef

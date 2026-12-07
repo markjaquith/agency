@@ -46,6 +46,17 @@ test attribution. Logging is best effort and never changes command output or
 exit behavior. Databases created by versions before this privacy boundary are
 cleared because their command paths may contain positional values.
 
+When a command fails, Agency also saves a local failure record at
+`$XDG_STATE_HOME/agency/failures/<id>.json` (next to the usage database) and
+prints `Failure details saved to <path>` after the error. The record holds the
+command path, outcome code, error tag, the error message, and, when a subprocess
+failed, its stage (such as `fetch` or `create-worktree`), argv, exit code, and
+the last 8,000 characters of its stderr. URL credentials, common token formats,
+and `password=`-style values are redacted. Because these records can contain
+paths and Git output, they are never exported; the usage event stores only the
+random `failureId` that names the file. Records follow the same opt-out and
+retention settings as usage events, and usage errors are not recorded.
+
 ## Core Model
 
 - A **workbase** is the root containing durable documents and local repository
@@ -1751,6 +1762,37 @@ Read-only references use `<alias>:<ref>` on the CLI and `{ repo, ref }` in YAML.
 Agency resolves the ref to a commit and creates a detached worktree. Existing
 reference worktrees are reused only while their commit still matches the declared
 ref; use a commit SHA as `ref` when reproducibility matters.
+
+#### Shared Repository Lock
+
+Several tasks can share one repository alias, and parallel launches would
+otherwise run `git fetch` and register worktrees in the same clone at once. Agency
+serializes those operations with one lock per repository at
+`<git-common-dir>/agency/repo.lock` (for example `repos/<alias>/.git/agency/` or,
+for a bare clone, `repos/<alias>/agency/`). The lock covers base and reference
+fetches, `worktreeCreateCommand` or `git worktree add`, worktree removal
+(including `worktreeRemoveCommand` and archive teardown), worktree repair, and the
+fetches made by `agency push`, `agency rebase`, and review creation or refresh.
+It is never held while an agent runs or while `postCheckoutCommand` runs, so a
+slow `worktreeCreateCommand` (for example one with blocking hooks) holds it for
+its full duration.
+
+A second operation waits instead of failing and reports
+`Waiting for another Agency operation on '<alias>' (pid …)...` on stderr. It gives
+up after 15 minutes with a `REPOSITORY_LOCKED` error naming the holder and the
+lock path. The lock records its owner's pid, host, command, and a token, and
+Agency reclaims it when that process is no longer running on this host or the
+lock is older than 30 minutes. Operations on several repositories take their
+locks in sorted alias order.
+
+Fetches that fail because another Git process holds a lock (`cannot lock ref`,
+`Unable to create '….lock'`, `shallow.lock`, `but expected`, and similar) are
+retried up to three times with exponential backoff and jitter, which also covers
+Git processes started outside Agency. Authentication failures, missing refs, and
+other errors fail immediately. While holding the lock, Agency records each
+successful prepare fetch in `<git-common-dir>/agency/fetch-state.json`; another
+prepare of the same ref within 60 seconds reuses that fetch, so only the first of
+several parallel launches contacts the remote.
 
 `agency push` publishes the execution unit identified by current Agency context
 without creating a pull request. It requires a valid, registered writable

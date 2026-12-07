@@ -7,7 +7,7 @@ import {
 	test,
 } from "bun:test"
 import { access, chmod, mkdir, realpath, stat, symlink } from "node:fs/promises"
-import { join, sep } from "node:path"
+import { basename, join, sep } from "node:path"
 import errorFixture from "../fixtures/protocol/error.json"
 import successFixture from "../fixtures/protocol/success.json"
 import { cleanupTempDir, createTempDir } from "./test-utils"
@@ -186,25 +186,31 @@ describe("CLI", () => {
 			AGENCY_USAGE_TEST: "1",
 		}
 		expect((await runCli(["--version"], projectRoot, env)).exitCode).toBe(0)
-		expect(
-			(
-				await runCli(
-					[
-						"task",
-						"create",
-						"private-customer-id",
-						"--repo",
-						"private-repository",
-						"--description",
-						"private free-form input",
-						"--cwd",
-						"/private/customer/path",
-					],
-					projectRoot,
-					env,
-				)
-			).exitCode,
-		).toBe(1)
+		const failed = await runCli(
+			[
+				"task",
+				"create",
+				"private-customer-id",
+				"--repo",
+				"private-repository",
+				"--description",
+				"private free-form input",
+				"--cwd",
+				"/private/customer/path",
+			],
+			projectRoot,
+			env,
+		)
+		expect(failed.exitCode).toBe(1)
+		const failurePath = failed.stderr.match(
+			/^Failure details saved to (.+\.json)$/m,
+		)?.[1]
+		expect(failurePath).toStartWith(join(state, "agency", "failures"))
+		expect(JSON.parse(await Bun.file(failurePath!).text())).toMatchObject({
+			commandPath: "task/create",
+			outcomeCode: "WORKBASE_NOT_FOUND",
+			errorTag: "WorkbaseNotFoundError",
+		})
 		expect(
 			(await runCli(["unknown", "--private-flag=value"], projectRoot, env))
 				.exitCode,
@@ -233,6 +239,7 @@ describe("CLI", () => {
 				flagNames: ["cwd", "description", "repo"],
 				outcome: "failure",
 				outcomeCode: "WORKBASE_NOT_FOUND",
+				failureId: basename(failurePath!, ".json"),
 			}),
 			expect.objectContaining({
 				journeySequence: 3,

@@ -18,6 +18,15 @@ import type { BaseCommandOptions } from "../utils/command"
 import { createLoggers } from "../utils/effect"
 import { createProgress } from "../utils/progress"
 import { withWorktreeLocks } from "./WorktreeLock"
+import {
+	recentFetch,
+	recordFetch,
+	repositoryStateDirectory,
+	withRepositoryLocks,
+	type RepositoryLockOptions,
+} from "./RepositoryLock"
+import { retryTransientGitFetch } from "./git-fetch"
+import type { CommandFailure } from "../utils/command-failure"
 import { gitStatusDirty, VersionControlService } from "./VersionControlService"
 import type {
 	RegisteredWorkspace,
@@ -32,6 +41,7 @@ class WorktreeError extends Data.TaggedError("WorktreeError")<{
 	readonly completed?: readonly string[]
 	readonly rolledBack?: readonly string[]
 	readonly manualRecovery?: readonly string[]
+	readonly failure?: CommandFailure
 	readonly cause?: unknown
 }> {}
 
@@ -363,6 +373,28 @@ const originRef = (ref: string) =>
 		.replace(/^refs\/heads\//, "")
 
 const gitFetchTimeoutMs = 4 * 60 * 1000
+// A fetch of the same ref this recent, recorded under the repository lock, is
+// reused so parallel launches do not each fetch the same base again.
+const recentFetchWindowMs = 60 * 1000
+
+const repositoryLockReportingFor = (
+	options: BaseCommandOptions,
+	progress: ReturnType<typeof createProgress>,
+): RepositoryLockOptions => {
+	const report = (message: string) => {
+		if (options.silent || options.json) return
+		if (process.stderr.isTTY) progress.start(message)
+		else console.error(message)
+	}
+	return {
+		onWait: report,
+		onAcquired: (message) => {
+			if (options.silent || options.json) return
+			if (process.stderr.isTTY) progress.succeed(message)
+			else console.error(message)
+		},
+	}
+}
 
 interface MaterializeOptions extends BaseCommandOptions {
 	readonly force?: boolean
@@ -994,6 +1026,10 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 					})
 					const forwardCommandOutput =
 						options.verbose === true && !options.silent && !options.json
+					const repositoryLockReporting = repositoryLockReportingFor(
+						options,
+						progress,
+					)
 					const { root, config } = yield* workbase.loadConfig(startPath)
 					const materialization = Effect.gen(function* () {
 						if (!options.validationAlreadyPerformed) {
@@ -1285,6 +1321,17 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 									})
 								}
 
+								const lockRepository = <A, E, R>(
+									effect: Effect.Effect<A, E, R>,
+								) =>
+									options.dryRun
+										? effect
+										: withRepositoryLocks(
+												[{ alias, repositoryPath }],
+												effect,
+												repositoryLockReporting,
+											)
+
 								const fetchOrigin = (ref: string) =>
 									Effect.gen(function* () {
 										const remote = yield* fs.runCommand(
@@ -1298,7 +1345,7 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 											],
 											{ captureOutput: true },
 										)
-										if (remote.exitCode !== 0) return false
+										if (remote.exitCode !== 0) return null
 										const command = [
 											"git",
 											"-C",
@@ -1314,21 +1361,65 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 												command,
 												status: "planned",
 											})
-											return false
+											return null
 										}
 
+										const stateDirectory =
+											yield* repositoryStateDirectory(repositoryPath)
+										const recent = yield* recentFetch(
+											stateDirectory,
+											"origin",
+											ref,
+											recentFetchWindowMs,
+										)
+										if (recent) {
+											verboseLog(
+												`Reusing '${ref}' for '${alias}' fetched ${Math.round(recent.ageMs / 1000)}s ago`,
+											)
+											return recent.commit
+										}
 										const status = `Fetching '${ref}' for '${alias}'`
 										progress.start(`${status}...`)
-										const fetch = yield* fs.runCommand(command, {
-											captureOutput: true,
-											timeoutMs: gitFetchTimeoutMs,
-										})
+										const fetch = yield* retryTransientGitFetch(
+											fs.runCommand(command, {
+												captureOutput: true,
+												timeoutMs: gitFetchTimeoutMs,
+											}),
+											{
+												onRetry: (attempt, delayMs) => {
+													const message = `${status} hit a Git lock; retrying (${attempt}) in ${Math.round(delayMs / 100) / 10}s`
+													progress.start(`${message}...`)
+													verboseLog(message)
+												},
+											},
+										)
 										if (fetch.exitCode !== 0) {
 											progress.fail(`${status} failed`)
 											return yield* new WorktreeError({
 												message: `Failed to fetch '${alias}': ${fetch.stderr}`,
+												failure: {
+													stage: "fetch",
+													command,
+													exitCode: fetch.exitCode,
+													stderr: fetch.stderr,
+												},
 											})
 										}
+										const fetched = yield* fs.runCommand(
+											[
+												"git",
+												"-C",
+												repositoryPath,
+												"rev-parse",
+												"--verify",
+												"FETCH_HEAD^{commit}",
+											],
+											{ captureOutput: true },
+										)
+										const commit =
+											fetched.exitCode === 0 ? fetched.stdout.trim() : ""
+										if (commit)
+											yield* recordFetch(stateDirectory, "origin", ref, commit)
 										progress.succeed(`${status} complete`)
 										operations.push({
 											action: "fetch",
@@ -1336,7 +1427,7 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 											command,
 											status: "completed",
 										})
-										return true
+										return commit || null
 									})
 
 								const listed = yield* fs.runCommand(
@@ -1446,84 +1537,124 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 											message: `Worktree registry contains a missing checkout at ${checkoutPath}`,
 										})
 									}
-									yield* fetchOrigin(originRef(executionBase))
+									const args = yield* lockRepository(
+										Effect.gen(function* () {
+											yield* fetchOrigin(originRef(executionBase))
 
-									let args: string[]
-									let env: Record<string, string> | undefined
-									if (config.worktreeCreateCommand) {
-										const variables = {
-											repo: repositoryPath,
-											worktree: checkoutPath,
-											branch: checkout.branch,
-											base: executionBase,
-										}
-										try {
-											args = expandWorktreeCommand(
-												"worktreeCreateCommand",
-												config.worktreeCreateCommand,
-												variables,
-											)
-										} catch (cause) {
-											return yield* new WorktreeError({
-												message:
-													cause instanceof Error
-														? cause.message
-														: "Invalid worktreeCreateCommand",
-											})
-										}
-										env = worktreeCommandEnvironment(variables)
-									} else {
-										const branchExists = yield* fs.runCommand(
-											[
-												"git",
-												"-C",
-												repositoryPath,
-												"show-ref",
-												"--verify",
-												branchRef,
-											],
-											{ captureOutput: true },
-										)
-										if (branchExists.exitCode !== 0) {
-											const command = [
-												"git",
-												"-C",
-												repositoryPath,
-												"branch",
-												checkout.branch,
-												executionBase,
-											]
-											operations.push({
-												action: "create-branch",
-												repo: alias,
-												command,
-												status: options.dryRun ? "planned" : "completed",
-											})
-											if (!options.dryRun) {
-												const createBranch = yield* fs.runCommand(command, {
-													captureOutput: true,
-												})
-												if (createBranch.exitCode !== 0) {
+											let args: string[]
+											let env: Record<string, string> | undefined
+											if (config.worktreeCreateCommand) {
+												const variables = {
+													repo: repositoryPath,
+													worktree: checkoutPath,
+													branch: checkout.branch,
+													base: executionBase,
+												}
+												try {
+													args = expandWorktreeCommand(
+														"worktreeCreateCommand",
+														config.worktreeCreateCommand,
+														variables,
+													)
+												} catch (cause) {
 													return yield* new WorktreeError({
-														message: `Failed to create branch '${checkout.branch}': ${createBranch.stderr}`,
+														message:
+															cause instanceof Error
+																? cause.message
+																: "Invalid worktreeCreateCommand",
 													})
 												}
-												createdBranches.push({
-													repo: alias,
-													branch: checkout.branch,
+												env = worktreeCommandEnvironment(variables)
+											} else {
+												const branchExists = yield* fs.runCommand(
+													[
+														"git",
+														"-C",
+														repositoryPath,
+														"show-ref",
+														"--verify",
+														branchRef,
+													],
+													{ captureOutput: true },
+												)
+												if (branchExists.exitCode !== 0) {
+													const command = [
+														"git",
+														"-C",
+														repositoryPath,
+														"branch",
+														checkout.branch,
+														executionBase,
+													]
+													operations.push({
+														action: "create-branch",
+														repo: alias,
+														command,
+														status: options.dryRun ? "planned" : "completed",
+													})
+													if (!options.dryRun) {
+														const createBranch = yield* fs.runCommand(command, {
+															captureOutput: true,
+														})
+														if (createBranch.exitCode !== 0) {
+															return yield* new WorktreeError({
+																message: `Failed to create branch '${checkout.branch}': ${createBranch.stderr}`,
+																failure: {
+																	stage: "create-branch",
+																	command,
+																	exitCode: createBranch.exitCode,
+																	stderr: createBranch.stderr,
+																},
+															})
+														}
+														createdBranches.push({
+															repo: alias,
+															branch: checkout.branch,
+														})
+													}
+												}
+												args = [
+													"git",
+													"-C",
+													repositoryPath,
+													"worktree",
+													"add",
+													checkoutPath,
+													checkout.branch,
+												]
+											}
+											if (options.dryRun) return args
+											if (config.worktreeCreateCommand) {
+												verboseLog(
+													`Running worktree command: ${formatCommand(args)}`,
+												)
+											}
+											const result = yield* fs.runCommand(args, {
+												cwd: repositoryPath,
+												captureOutput: true,
+												forwardOutput:
+													config.worktreeCreateCommand && forwardCommandOutput,
+												env,
+											})
+											if (result.exitCode !== 0) {
+												return yield* new WorktreeError({
+													message: `Failed to create worktree for '${alias}': ${result.stderr}`,
+													failure: {
+														stage: "create-worktree",
+														command: args,
+														exitCode: result.exitCode,
+														stderr: result.stderr,
+													},
 												})
 											}
-										}
-										args = [
-											"git",
-											"-C",
-											repositoryPath,
-											"worktree",
-											"add",
-											checkoutPath,
-											checkout.branch,
-										]
-									}
+											if (!(yield* fs.isDirectory(checkoutPath))) {
+												return yield* new WorktreeError({
+													message: `Worktree command did not create ${checkoutPath}`,
+												})
+											}
+											return args
+										}),
+									)
 									if (options.dryRun) {
 										operations.push({
 											action: "create-worktree",
@@ -1587,28 +1718,6 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 										continue
 									}
 
-									if (config.worktreeCreateCommand) {
-										verboseLog(
-											`Running worktree command: ${formatCommand(args)}`,
-										)
-									}
-									const result = yield* fs.runCommand(args, {
-										cwd: repositoryPath,
-										captureOutput: true,
-										forwardOutput:
-											config.worktreeCreateCommand && forwardCommandOutput,
-										env,
-									})
-									if (result.exitCode !== 0) {
-										return yield* new WorktreeError({
-											message: `Failed to create worktree for '${alias}': ${result.stderr}`,
-										})
-									}
-									if (!(yield* fs.isDirectory(checkoutPath))) {
-										return yield* new WorktreeError({
-											message: `Worktree command did not create ${checkoutPath}`,
-										})
-									}
 									operations.push({
 										action: "create-worktree",
 										repo: alias,
@@ -1662,27 +1771,30 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 										action: "created",
 									})
 								} else {
-									const fetched = isCommitId(checkout.ref)
-										? false
-										: yield* fetchOrigin(originRef(checkout.ref))
-									const resolvedRefName = fetched ? "FETCH_HEAD" : checkout.ref
-									const resolvedRef = options.dryRun
-										? {
-												exitCode: 0,
-												stdout: preflightCommits.get(alias)!,
-												stderr: "",
-											}
-										: yield* fs.runCommand(
+									const resolvedRef = yield* lockRepository(
+										Effect.gen(function* () {
+											const fetchedCommit = isCommitId(checkout.ref)
+												? null
+												: yield* fetchOrigin(originRef(checkout.ref))
+											if (options.dryRun)
+												return {
+													exitCode: 0,
+													stdout: preflightCommits.get(alias)!,
+													stderr: "",
+												}
+											return yield* fs.runCommand(
 												[
 													"git",
 													"-C",
 													repositoryPath,
 													"rev-parse",
 													"--verify",
-													`${resolvedRefName}^{commit}`,
+													`${fetchedCommit ?? checkout.ref}^{commit}`,
 												],
 												{ captureOutput: true },
 											)
+										}),
+									)
 									if (resolvedRef.exitCode !== 0) {
 										return yield* new WorktreeError({
 											message: `Reference '${checkout.ref}' for repository '${alias}' does not resolve to a commit`,
@@ -1777,12 +1889,20 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 										})
 										continue
 									}
-									const result = yield* fs.runCommand(command, {
-										captureOutput: true,
-									})
+									const result = yield* lockRepository(
+										fs.runCommand(command, {
+											captureOutput: true,
+										}),
+									)
 									if (result.exitCode !== 0) {
 										return yield* new WorktreeError({
 											message: `Failed to create worktree for '${alias}': ${result.stderr}`,
+											failure: {
+												stage: "create-worktree",
+												command,
+												exitCode: result.exitCode,
+												stderr: result.stderr,
+											},
 										})
 									}
 									operations.push({
@@ -2322,7 +2442,7 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 								}
 								return { checkoutExists, registered }
 							})
-						const removed = yield* Effect.gen(function* () {
+						const removePlanned = Effect.gen(function* () {
 							for (const plan of removalPlans) {
 								if (
 									config.worktreeRemoveCommand &&
@@ -2481,7 +2601,17 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 								}),
 							),
 						)
-						return removed
+						return yield* withRepositoryLocks(
+							removalPlans.map(({ alias, repositoryPath }) => ({
+								alias,
+								repositoryPath,
+							})),
+							removePlanned,
+							repositoryLockReportingFor(
+								options,
+								createProgress({ silent: options.silent || options.json }),
+							),
+						)
 					})
 					return yield* options.lockHeld
 						? removal
@@ -2726,9 +2856,16 @@ export class WorktreeService extends Context.Service<WorktreeService>()(
 										: [],
 								})
 							}
-							const result = yield* fs.runCommand(command, {
-								captureOutput: true,
-							})
+							const result = yield* withRepositoryLocks(
+								[{ alias: checkout.repo, repositoryPath }],
+								fs.runCommand(command, {
+									captureOutput: true,
+								}),
+								repositoryLockReportingFor(
+									options,
+									createProgress({ silent: options.silent || options.json }),
+								),
+							)
 							if (result.exitCode !== 0) {
 								return yield* new WorktreeError({
 									message: `Failed to repair worktree for '${checkout.repo}': ${result.stderr}`,
