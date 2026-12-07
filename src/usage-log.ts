@@ -1,14 +1,15 @@
 import { Database } from "bun:sqlite"
-import { createHash } from "node:crypto"
-import { mkdir } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { errorEnvelope } from "./protocol"
+import { findCommandFailure } from "./utils/command-failure"
 
 const USAGE_EVENT_VERSION = 2 as const
 const DEFAULT_RETENTION_DAYS = 90
 
 const INVOCATION_SOURCES = new Set(["human", "agent", "automation"])
-const USAGE_EVENT_COLUMNS = new Set([
+const LEGACY_USAGE_EVENT_COLUMNS = [
 	"id",
 	"event_version",
 	"journey_id",
@@ -26,7 +27,13 @@ const USAGE_EVENT_COLUMNS = new Set([
 	"vcs",
 	"terminal_stage",
 	"category",
+]
+const USAGE_EVENT_COLUMNS = new Set([
+	...LEGACY_USAGE_EVENT_COLUMNS,
+	"failure_id",
 ])
+const MAX_FAILURE_MESSAGE = 4_000
+const MAX_FAILURE_STDERR = 8_000
 
 export type UsageOutcomeCode =
 	| "SUCCESS"
@@ -51,6 +58,7 @@ export interface UsageEvent {
 	readonly vcs?: "git"
 	readonly terminalStage?: string
 	readonly category?: string
+	readonly failureId?: string
 }
 
 export const usageOutcomeCode = (error: unknown): UsageOutcomeCode => {
@@ -139,10 +147,16 @@ const openDatabase = async (env: NodeJS.ProcessEnv) => {
 	const existingColumns = database
 		.query("PRAGMA table_info(usage_events)")
 		.all() as { name: string }[]
+	const existingNames = new Set(existingColumns.map(({ name }) => name))
 	if (
+		existingNames.size === LEGACY_USAGE_EVENT_COLUMNS.length &&
+		LEGACY_USAGE_EVENT_COLUMNS.every((name) => existingNames.has(name))
+	) {
+		database.run("ALTER TABLE usage_events ADD COLUMN failure_id TEXT")
+	} else if (
 		existingColumns.length > 0 &&
-		(existingColumns.length !== USAGE_EVENT_COLUMNS.size ||
-			existingColumns.some(({ name }) => !USAGE_EVENT_COLUMNS.has(name)))
+		(existingNames.size !== USAGE_EVENT_COLUMNS.size ||
+			[...existingNames].some((name) => !USAGE_EVENT_COLUMNS.has(name)))
 	) {
 		// Version 1 could contain positional values. Do not preserve unsafe telemetry.
 		database.run("DROP TABLE usage_events")
@@ -165,7 +179,8 @@ const openDatabase = async (env: NodeJS.ProcessEnv) => {
 			exit_status INTEGER NOT NULL,
 			vcs TEXT,
 			terminal_stage TEXT,
-			category TEXT
+			category TEXT,
+			failure_id TEXT
 		)
 	`)
 	database.run(
@@ -194,13 +209,14 @@ export async function recordUsageEvent(
 						event_version, journey_id, journey_sequence,
 						invocation_source, is_test, occurred_at,
 						agency_version, command_path, flag_names, duration_ms,
-						outcome, outcome_code, exit_status, vcs, terminal_stage, category
+						outcome, outcome_code, exit_status, vcs, terminal_stage, category,
+						failure_id
 					) VALUES (
 						?, ?,
 						CASE WHEN ? IS NULL THEN NULL ELSE
 							(SELECT COALESCE(MAX(journey_sequence), 0) + 1 FROM usage_events WHERE journey_id = ?)
 						END,
-						?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+						?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 					)
 				`)
 			.run(
@@ -221,6 +237,7 @@ export async function recordUsageEvent(
 				event.vcs ?? null,
 				event.terminalStage ?? null,
 				event.category ?? null,
+				event.failureId ?? null,
 			)
 	} catch {
 		// Usage logging must never affect command behavior.
@@ -242,7 +259,8 @@ export async function exportUsageEvents(
 				SELECT event_version, journey_id, journey_sequence,
 					invocation_source, is_test, occurred_at,
 					agency_version, command_path, flag_names, duration_ms,
-					outcome, outcome_code, exit_status, vcs, terminal_stage, category
+					outcome, outcome_code, exit_status, vcs, terminal_stage, category,
+					failure_id
 				FROM usage_events ORDER BY occurred_at, id
 			`)
 			.all() as Record<string, string | number | null>[]
@@ -265,10 +283,122 @@ export async function exportUsageEvents(
 				? {}
 				: { terminalStage: row.terminal_stage }),
 			...(row.category == null ? {} : { category: row.category }),
+			...(row.failure_id == null ? {} : { failureId: row.failure_id }),
 		}))
 	} catch {
 		return []
 	} finally {
 		database?.close()
+	}
+}
+
+const failureDirectory = (env: NodeJS.ProcessEnv) =>
+	join(dirname(usageDatabasePath(env)), "failures")
+
+const redact = (text: string) =>
+	text
+		.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1<redacted>@")
+		.replace(
+			/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,})/g,
+			"<redacted>",
+		)
+		.replace(
+			/\b(authorization)\s*:\s*(?:(?:bearer|basic|token)\s+)?\S+/gi,
+			"$1: <redacted>",
+		)
+		.replace(/\b(bearer)\s+\S+/gi, "$1 <redacted>")
+		.replace(
+			/\b(token|password|passwd|secret|api[_-]?key)(\s*[:=]\s*)\S+/gi,
+			"$1$2<redacted>",
+		)
+
+const tail = (text: string, limit: number) =>
+	text.length > limit ? `…${text.slice(-limit)}` : text
+
+/** Local diagnostic evidence for a failed command; never exported as telemetry. */
+export interface FailureRecord {
+	readonly version: 1
+	readonly id: string
+	readonly occurredAt: string
+	readonly agencyVersion: string
+	readonly commandPath: string
+	readonly outcomeCode: UsageOutcomeCode
+	readonly errorTag: string | null
+	readonly message: string
+	readonly stage: string | null
+	readonly command: readonly string[] | null
+	readonly exitCode: number | null
+	readonly stderr: string | null
+}
+
+export const buildFailureRecord = (
+	error: unknown,
+	context: {
+		readonly commandPath: string
+		readonly agencyVersion: string
+		readonly id?: string
+		readonly now?: Date
+	},
+): FailureRecord => {
+	const failure = findCommandFailure(error)
+	const tag =
+		typeof error === "object" &&
+		error !== null &&
+		"_tag" in error &&
+		typeof error._tag === "string"
+			? error._tag
+			: error instanceof Error
+				? error.name
+				: null
+	const message =
+		typeof error === "object" &&
+		error !== null &&
+		"message" in error &&
+		typeof error.message === "string"
+			? error.message
+			: String(error)
+	return {
+		version: 1,
+		id: context.id ?? randomUUID(),
+		occurredAt: (context.now ?? new Date()).toISOString(),
+		agencyVersion: context.agencyVersion,
+		commandPath: context.commandPath,
+		outcomeCode: usageOutcomeCode(error),
+		errorTag: tag,
+		message: tail(redact(message), MAX_FAILURE_MESSAGE),
+		stage: failure?.stage ?? null,
+		command: failure ? failure.command.map(redact) : null,
+		exitCode: failure?.exitCode ?? null,
+		stderr: failure ? tail(redact(failure.stderr), MAX_FAILURE_STDERR) : null,
+	}
+}
+
+/**
+ * Saves a redacted, size-limited failure record under the Agency state
+ * directory and returns its path. Best effort: returns null when disabled or
+ * when storage is unavailable.
+ */
+export async function recordFailure(
+	record: FailureRecord,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+	if (!enabled(env)) return null
+	try {
+		const directory = failureDirectory(env)
+		await mkdir(directory, { recursive: true, mode: 0o700 })
+		const cutoff = Date.now() - retentionDays(env) * 24 * 60 * 60 * 1000
+		for (const entry of await readdir(directory)) {
+			if (!entry.endsWith(".json")) continue
+			const path = join(directory, entry)
+			const stats = await stat(path).catch(() => null)
+			if (stats && stats.mtimeMs < cutoff) await rm(path, { force: true })
+		}
+		const path = join(directory, `${record.id}.json`)
+		await writeFile(path, `${JSON.stringify(record, null, 2)}\n`, {
+			mode: 0o600,
+		})
+		return path
+	} catch {
+		return null
 	}
 }

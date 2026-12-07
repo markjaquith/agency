@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { mkdir, realpath, rename, rm, symlink } from "node:fs/promises"
-import { join, resolve } from "node:path"
+import { hostname } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { findCommandFailure } from "../utils/command-failure"
 import {
 	captureErrors,
 	cleanupTempDir,
@@ -389,6 +391,147 @@ describe("WorktreeService", () => {
 			expect.objectContaining({ repo: "agency", action: "reused" }),
 		])
 		expect(reused.operations).toEqual([])
+	})
+
+	const createTasks = (ids: readonly string[]) =>
+		runTestEffect(
+			TaskService.pipe(
+				Effect.flatMap((service) =>
+					Effect.forEach(ids, (id) =>
+						service.create(
+							{
+								id,
+								ticketUrl: "https://example.com/task",
+								repo: "agency",
+								branch: `task/${id}`,
+								base: "main",
+							},
+							root,
+						),
+					),
+				),
+			),
+		)
+
+	test("serializes concurrent prepares that share a repository and reuses the fresh fetch", async () => {
+		await createTasks(["alpha", "beta"])
+		const lockPath = join(root, "repos/agency/agency/repo.lock")
+		// Hold the repository lock briefly, as a concurrent Agency process would.
+		await mkdir(dirname(lockPath), { recursive: true })
+		await Bun.write(
+			lockPath,
+			JSON.stringify({
+				pid: process.pid,
+				token: "other-process",
+				hostname: hostname(),
+				acquiredAt: new Date().toISOString(),
+				command: "agency work",
+			}),
+		)
+		const startedAt = Date.now()
+		let workspaces: Effect.Success<
+			ReturnType<WorktreeService["Service"]["materialize"]>
+		>[] = []
+		const messages = await captureErrors(async () => {
+			const prepares = Promise.all(
+				["alpha", "beta"].map((id) =>
+					runTestEffect(
+						WorktreeService.pipe(
+							Effect.flatMap((service) =>
+								service.materialize(id, undefined, root),
+							),
+						),
+					),
+				),
+			)
+			await Bun.sleep(400)
+			await rm(lockPath)
+			workspaces = await prepares
+		})
+		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(400)
+		expect(workspaces.map(({ checkouts }) => checkouts[0]?.action)).toEqual([
+			"created",
+			"created",
+		])
+		const fetches = workspaces.map(
+			({ operations }) =>
+				operations.filter((operation) => operation.action === "fetch").length,
+		)
+		expect(fetches.sort()).toEqual([0, 1])
+		expect(
+			messages.some((message) =>
+				message.startsWith(
+					"Waiting for another Agency operation on 'agency' (pid ",
+				),
+			),
+		).toBe(true)
+		expect(await Bun.file(lockPath).exists()).toBe(false)
+	})
+
+	test("retries a base fetch that hits a concurrent Git ref lock", async () => {
+		await createTasks(["locked"])
+		const repository = join(root, "repos/agency")
+		await git(
+			["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+			repository,
+		)
+		const refLock = join(repository, "refs/remotes/origin/main.lock")
+		await mkdir(dirname(refLock), { recursive: true })
+		await Bun.write(refLock, "")
+		setTimeout(() => void rm(refLock, { force: true }), 800)
+		let workspace!: Effect.Success<
+			ReturnType<WorktreeService["Service"]["materialize"]>
+		>
+		const messages = await captureErrors(async () => {
+			workspace = await runTestEffect(
+				WorktreeService.pipe(
+					Effect.flatMap((service) =>
+						service.materialize("locked", undefined, root, { verbose: true }),
+					),
+				),
+			)
+		})
+		expect(messages).toContainEqual(
+			expect.stringMatching(
+				/^Fetching 'main' for 'agency' hit a Git lock; retrying \(1\) in /,
+			),
+		)
+		expect(workspace.operations).toContainEqual(
+			expect.objectContaining({ action: "fetch", status: "completed" }),
+		)
+		expect(
+			await gitOutput(["rev-parse", "refs/remotes/origin/main"], repository),
+		).toBe(await gitOutput(["rev-parse", "main"], source))
+	})
+
+	test("records the failing fetch command and stderr", async () => {
+		await createTasks(["unreachable"])
+		await git(
+			["remote", "set-url", "origin", join(root, "missing")],
+			join(root, "repos/agency"),
+		)
+		const failure = await runTestEffect(
+			Effect.flip(
+				WorktreeService.pipe(
+					Effect.flatMap((service) =>
+						service.materialize("unreachable", undefined, root),
+					),
+				),
+			),
+		)
+		expect(findCommandFailure(failure)).toEqual({
+			stage: "fetch",
+			command: [
+				"git",
+				"-C",
+				join(root, "repos/agency"),
+				"fetch",
+				"origin",
+				"main",
+			],
+			exitCode: 128,
+			stderr: expect.stringContaining("does not appear to be a git repository"),
+		})
 	})
 
 	test("reuses an immutable reference checkout without fetching", async () => {

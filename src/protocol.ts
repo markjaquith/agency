@@ -147,6 +147,12 @@ const errorMetadata: Readonly<Record<string, ErrorMetadata>> = {
 		remediation:
 			"Correct the item selector or triage prompt configuration and retry.",
 	},
+	RepositoryLockError: {
+		code: "REPOSITORY_LOCKED",
+		retryable: true,
+		remediation:
+			"Retry after the other Agency operation finishes; remove the lock reported in error.fields.lockPath only if no Agency process is using it.",
+	},
 	SupervisionStateLockError: {
 		code: "SUPERVISION_STATE_LOCKED",
 		retryable: true,

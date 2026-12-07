@@ -72,7 +72,9 @@ import {
 	writeEnvelope,
 } from "./src/protocol"
 import {
+	buildFailureRecord,
 	exportUsageEvents,
+	recordFailure,
 	recordUsageEvent,
 	usageOutcomeCode,
 } from "./src/usage-log"
@@ -1077,15 +1079,25 @@ try {
 	) {
 		usageCommandPath = error.commandPath
 	}
+	const outcomeCode = usageOutcomeCode(error)
+	const failure =
+		outcomeCode === "CLI_USAGE"
+			? null
+			: buildFailureRecord(error, {
+					commandPath: usageCommandPath,
+					agencyVersion: VERSION,
+				})
+	const failurePath = failure ? await recordFailure(failure) : null
 	await recordUsageEvent(
 		{
 			commandPath: usageCommandPath,
 			flagNames: usageFlagNames,
 			durationMs: performance.now() - invocationStartedAt,
 			outcome: "failure",
-			outcomeCode: usageOutcomeCode(error),
+			outcomeCode,
 			exitStatus: 1,
 			...pushUsageDetails(error),
+			...(failure && failurePath ? { failureId: failure.id } : {}),
 		},
 		VERSION,
 	)
@@ -1112,5 +1124,6 @@ try {
 	} else {
 		console.error("An unexpected error occurred:", error)
 	}
+	if (failurePath) console.error(`Failure details saved to ${failurePath}`)
 	process.exit(1)
 }

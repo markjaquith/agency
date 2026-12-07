@@ -1,5 +1,7 @@
 import { Data, Effect, Result, Context, Layer } from "effect"
 import { ContextService } from "./ContextService"
+import { isTransientGitLockFailure } from "./git-fetch"
+import { withRepositoryLocks } from "./RepositoryLock"
 import { FileSystemService } from "./FileSystemService"
 import { PhaseService } from "./PhaseService"
 import { TaskService } from "./TaskService"
@@ -141,6 +143,8 @@ type PushStage =
 
 interface PushOptions {
 	readonly onProgress?: (stage: PushStage) => void
+	/** Reports waiting for another Agency operation on the repository. */
+	readonly onWait?: (message: string) => void
 	readonly fetchTimeoutMs?: number
 	readonly pushTimeoutMs?: number
 	readonly retryDelayMs?: number
@@ -403,6 +407,7 @@ const gitEnvironment = (): Record<string, string> => ({
 
 const publishGit = (
 	fs: FileSystemService["Service"],
+	alias: string,
 	checkout: string,
 	remote: string,
 	branch: string,
@@ -509,14 +514,20 @@ const publishGit = (
 				{ timeoutMs: fetchTimeoutMs, env },
 			).pipe(
 				Effect.catch((error) =>
-					attempt < 2 && ["timeout", "transport"].includes(error.category)
-						? Effect.sleep(retryDelayMs + Math.floor(Math.random() * 100)).pipe(
-								Effect.flatMap(() => fetchRemote(attempt + 1)),
-							)
+					(attempt < 2 && ["timeout", "transport"].includes(error.category)) ||
+					(attempt < 4 && isTransientGitLockFailure(error.message))
+						? Effect.sleep(
+								retryDelayMs * 2 ** (attempt - 1) +
+									Math.floor(Math.random() * 100),
+							).pipe(Effect.flatMap(() => fetchRemote(attempt + 1)))
 						: Effect.fail(error),
 				),
 			)
-		yield* fetchRemote(1)
+		yield* withRepositoryLocks(
+			[{ alias, repositoryPath: checkout }],
+			fetchRemote(1),
+			{ onWait: options.onWait },
+		)
 		const [tip, baseRevision] = yield* Effect.all(
 			[
 				gitRevision(fs, checkout, "HEAD", "validate"),
@@ -830,6 +841,7 @@ export class PushService extends Context.Service<PushService>()("PushService", {
 				const remote = config.delivery?.remote ?? "origin"
 				const published = yield* publishGit(
 					fs,
+					context.authority.writable.repo,
 					checkout,
 					remote,
 					execution.branch,
