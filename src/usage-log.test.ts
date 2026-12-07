@@ -296,7 +296,7 @@ describe("usage logging", () => {
 			occurredAt: "2026-12-07T17:45:49.000Z",
 			agencyVersion: "1.2.3",
 			commandPath: "work",
-			outcomeCode: "COMMAND_FAILED",
+			outcomeCode: "WORKTREE_ERROR",
 			errorTag: "WorktreeError",
 			stage: "fetch",
 			command: [
